@@ -113,6 +113,15 @@ const meta = {
   summaryShort: '全部验收标准满足。',
   answer: '任务已完成。',
   warning: '',
+  human: {
+    available: true,
+    confirmed: true,
+    mode: 'threshold',
+    decisions: 1,
+    roadmap: ['确认清单：我会先问一句再动手', '执行：worker 子代理写代码', '验收：reviewer 子代理挑刺'],
+    notes: ['你选择「只在连续驳回时问」'],
+    acceptanceFinal: '必须给出两句话的技术说明',
+  },
   rounds_detail: [
     {
       round: 1,
@@ -272,9 +281,81 @@ hookCursor = 0
 hookState.length = 0
 const tree = expand(RelayView({ phase: 'result', block: { isError: false, args: fakeArgs(), meta }, useDisclosure: makeUseDisclosure(true) }))
 const flat = JSON.stringify(tree, (key, value) => (typeof value === 'function' ? undefined : value))
-for (const expected of ['轮次时间线', '第 1 轮', '驳回', '82 分', '阻断', '第 4 条与第 5 条冲突', 'relay-e2e/card-demo.txt', '最终结论']) {
+for (const expected of [
+  '轮次时间线', '第 1 轮', '驳回', '82 分', '阻断', '第 4 条与第 5 条冲突', 'relay-e2e/card-demo.txt', '最终结论',
+  '👤 人工节点', '确认清单：已过目', '连续驳回才问', '已问你 1 次',
+  '验收：reviewer 子代理挑刺', '你选择「只在连续驳回时问」', '必须给出两句话的技术说明',
+]) {
   if (!flat.includes(expected)) {
     console.error(`FAIL 展开态缺少文案: ${expected}`)
+    process.exitCode = 1
+  }
+}
+
+// ---- 人工节点徽标文案：七种 stopped 都要有人话 -----------------------------
+const STOP_TEXT = {
+  approved: '审核通过',
+  'human-accepted': '你已接收',
+  'human-stopped': '按你要求停下',
+  declined: '未动手',
+  'max-rounds': '轮次用尽',
+  'no-progress': '连续无进展',
+  aborted: '已中断',
+}
+for (const [stopped, text] of Object.entries(STOP_TEXT)) {
+  hookCursor = 0
+  hookState.length = 0
+  const one = expand(RelayView({
+    phase: 'result',
+    block: { isError: false, args: fakeArgs(), meta: { ...meta, stopped } },
+    useDisclosure: makeUseDisclosure(true),
+  }))
+  const flatOne = JSON.stringify(one, (key, value) => (typeof value === 'function' ? undefined : value))
+  if (!flatOne.includes(text)) {
+    console.error(`FAIL stopped=${stopped} 没有显示「${text}」`)
+    process.exitCode = 1
+  }
+}
+
+// ---- 没有 human 的旧结果必须照常渲染（向后兼容）----------------------------
+{
+  const legacy = JSON.parse(JSON.stringify(meta))
+  delete legacy.human
+  hookCursor = 0
+  hookState.length = 0
+  const treeLegacy = expand(RelayView({
+    phase: 'result',
+    block: { isError: false, args: fakeArgs(), meta: legacy },
+    useDisclosure: makeUseDisclosure(true),
+  }))
+  const flatLegacy = JSON.stringify(treeLegacy, (key, value) => (typeof value === 'function' ? undefined : value))
+  if (flatLegacy.includes('👤 人工节点')) {
+    console.error('FAIL 没有 human 字段时仍然渲染了人工节点')
+    process.exitCode = 1
+  }
+  if (!flatLegacy.includes('轮次时间线')) {
+    console.error('FAIL 没有 human 字段时把轮次时间线也弄丢了')
+    process.exitCode = 1
+  }
+}
+
+// ---- human 形状异常不得崩 ---------------------------------------------------
+for (const [label, human] of [
+  ['human 为 null', null],
+  ['human 为字符串', 'oops'],
+  ['human 是空对象', {}],
+  ['human.roadmap 不是数组', { available: true, roadmap: 'x', notes: 5 }],
+]) {
+  try {
+    hookCursor = 0
+    hookState.length = 0
+    expand(RelayView({
+      phase: 'result',
+      block: { isError: false, args: fakeArgs(), meta: { ...meta, human } },
+      useDisclosure: makeUseDisclosure(true),
+    }))
+  } catch (error) {
+    console.error(`FAIL ${label}: ${error && error.message}`)
     process.exitCode = 1
   }
 }

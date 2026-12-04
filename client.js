@@ -247,6 +247,14 @@ window.__ModuleLoader__.load({
             )),
           )
           : null,
+        str(human.acceptanceFinal)
+          ? h(
+            'div',
+            { style: { color: C.muted, lineHeight: 1.6, fontSize: 11 } },
+            h('span', { style: { color: C.text } }, '验收标准 '),
+            h('span', { style: { fontFamily: MONO } }, str(human.acceptanceFinal)),
+          )
+          : null,
         notes.length > 0
           ? h(
             'div',
