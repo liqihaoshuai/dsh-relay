@@ -1,0 +1,25 @@
+# 依赖与产物
+node_modules/
+pnpm-lock.yaml
+package-lock.json
+yarn.lock
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 探针与实测产物（本地调试时产生，不入库）
+relay-probe/
+relay-probe2/
+relay-e2e/
+relay-label-probe/
+relay-scope-probe/
+relay-view-probe/

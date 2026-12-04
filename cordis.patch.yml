@@ -1,0 +1,41 @@
+# dsh-relay bundle layer: register the relay tool (dispatch → independent review → rework).
+# This file is the `dsh.bundle.patch` layer (see package.json#dsh.bundle.patch).
+# Layer semantics: a YAML array of row verbs; `insert` adds plugin rows to the
+# composed config. Later layers override a row by `id` (whole-config replacement),
+# so any config below is replaced wholesale rather than deep-merged.
+- insert:
+    # `id`: stable row identifier; later layers override this row by it.
+    - id: relay
+      # `name`: the module the loader imports; resolves to this package's entry (package.json#main → index.js).
+      name: dsh-relay
+      config:
+        # 工具名。改成别的名字可以同时挂多套路由不同的 relay。
+        toolName: relay
+        # 子代理后端。spawn 是 dsh-base 里已注册的进程内后端；需要更重的隔离时换成别的 provider。
+        subagentProvider: spawn
+        # 最多几轮（含首轮），1-6。
+        maxRounds: 3
+
+        # 执行者：真正动手、能读写文件和跑命令的那个。
+        # ↓↓↓ 这三个值是示例，先调 relay_routes 看你的环境里有什么，再改成真实可用的路由。
+        #     路由写错不会静默失败：调用时会直接报「provider "X" has no configured model "Y"」。
+        worker:
+          provider: workbuddy
+          model: deepseek-v4.1-flash
+          # reasoningEffort: high
+
+        # 审核者：一次无工具的模型调用，只判定不施工。
+        # 故意用与 worker 不同厂商的模型——同源审核容易自我确认。
+        reviewer:
+          provider: yg
+          model: gpt-5.6-sol
+          reasoningEffort: high
+          # 推理模型通常只接受默认温度，所以这里不设 temperature；
+          # 换到普通对话模型后可以加 temperature: 0.1 让判定更稳定。
+
+        # 工作区指纹比对：worker 声称完成但文件没动，会被当作证据交给审核方。
+        workspaceScan:
+          enabled: true
+          maxFiles: 4000
+          maxDepth: 8
+          # include: []   # 可选的全局指纹范围；不写就是全量比对 cwd

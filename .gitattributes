@@ -1,0 +1,7 @@
+# 仓库内统一 LF：插件要在 Windows 与 Linux/macOS 上都能直接跑，
+# CRLF 会让 node 解析 .mjs/.js 时多出 \r，也给 diff 制造噪音。
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.zip binary
