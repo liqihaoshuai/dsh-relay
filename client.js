@@ -42,6 +42,9 @@ window.__ModuleLoader__.load({
 
     const STOP_LABEL = {
       approved: '审核通过',
+      'human-accepted': '你已接收',
+      'human-stopped': '按你要求停下',
+      declined: '未动手',
       'max-rounds': '轮次用尽',
       'no-progress': '连续无进展',
       aborted: '已中断',
@@ -188,6 +191,72 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 人工节点：派发前的确认清单 + 连续驳回后的拍板。
+     * 只读投影，没有人的操作按钮 —— 人在这里只回答过问题。
+     */
+    function HumanBlock(props) {
+      const human = props.human
+      if (human === undefined || human === null || typeof human !== 'object') return null
+      const roadmap = Array.isArray(human.roadmap) ? human.roadmap : []
+      const notes = Array.isArray(human.notes) ? human.notes : []
+      const asked = num(human.decisions) || 0
+      const confirmed = human.confirmed === true
+      const modeText = { off: '不问，跑到底', always: '驳一次问一次', threshold: '连续驳回才问' }[str(human.mode)] || str(human.mode)
+      if (roadmap.length === 0 && notes.length === 0 && !human.available) return null
+
+      const label = confirmed ? '确认清单：已过目' : human.available === true ? '确认清单' : '人工节点'
+      const summary = asked > 0 ? `已问你 ${asked} 次` : confirmed ? '' : ''
+
+      return h(
+        'div',
+        {
+          style: {
+            border: `1px solid ${C.borderSoft}`,
+            borderRadius: 6,
+            padding: '6px 8px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+          },
+        },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' } },
+          h('span', { style: { color: C.text, fontWeight: 600 } }, '👤 人工节点'),
+          h(Badge, { color: confirmed ? C.ok : C.muted, borderColor: confirmed ? C.ok : C.borderSoft }, label),
+          modeText.length > 0
+            ? h(Badge, { color: C.muted, borderColor: C.borderSoft }, modeText)
+            : null,
+          summary.length > 0
+            ? h('span', { style: { color: C.muted, fontSize: 11 } }, summary)
+            : null,
+        ),
+        roadmap.length > 0
+          ? h(
+            'ul',
+            { style: { margin: 0, padding: 0, listStyle: 'none', font: 'inherit' } },
+            roadmap.map((step, index) => h(
+              'li',
+              {
+                key: `step-${index}`,
+                style: { display: 'flex', gap: 6, lineHeight: 1.6, color: C.muted, alignItems: 'baseline' },
+              },
+              h('span', { style: { flex: '0 0 auto', color: index === 0 ? C.ok : C.muted } }, index === 0 ? '●' : '○'),
+              h('span', { style: { color: C.text } }, str(step)),
+            )),
+          )
+          : null,
+        notes.length > 0
+          ? h(
+            'div',
+            { style: { color: C.muted, lineHeight: 1.6, fontFamily: MONO, fontSize: 11 } },
+            notes.map((note, index) => h('div', { key: `note-${index}` }, `· ${str(note)}`)),
+          )
+          : null,
+      )
+    }
+
     /** 一轮的时间线节点。 */
     function RoundRow(props) {
       const row = props.row || {}
@@ -316,6 +385,7 @@ window.__ModuleLoader__.load({
       const answer = meta === undefined ? '' : str(meta.answer)
       const summary = meta === undefined ? '' : str(meta.summary)
       const warning = meta === undefined ? '' : str(meta.warning)
+      const human = meta === undefined || meta.human === null || typeof meta.human !== 'object' ? undefined : meta.human
 
       const running = phase !== 'result'
       const hasMeta = meta !== undefined
@@ -432,6 +502,7 @@ window.__ModuleLoader__.load({
               `⚠ ${warning}`,
             )
             : null,
+          h(HumanBlock, { human }),
           rows.length > 0
             ? h(
               'div',
@@ -667,6 +738,9 @@ window.__ModuleLoader__.load({
                 task,
               )
               : null,
+            h(HumanBlock, {
+              human: meta !== undefined && meta.human !== null && typeof meta.human === 'object' ? meta.human : undefined,
+            }),
             rows.length > 0
               ? h(
                 'div',

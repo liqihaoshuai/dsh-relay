@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.0 — 2026-12-04
+
+把人机节点搬进审核环：派发前的确认清单、连续驳回后的升级拍板。
+交互形态参考 [MonarchAgents](https://github.com/hx2167564036-hash/MonarchAgents)，
+实现仍只依赖 DSH 自身的 `userQuestions` 服务（读 `ctx.get('userQuestions')` 或 `ctx.userQuestions`），零运行时依赖不变。
+
+### 新增
+
+- `humanReview.confirmBeforeStart`（默认 `true`）：派发前出确认清单——
+  任务摘要、三个问题（开始/先别动手、人机节点、验收标准改不改）、路由与轮次上限、指纹范围。
+  选了「先别动手」就一个子代理都不起，`stopped_reason: 'declined'`。
+- `humanReview.escalateAfter`（默认 `3`，0–6）：被连续驳回这么多轮后把决定权交回人：
+  继续 / 我都改好了照此接收 / 别跑了 / 换一个执行者。按「照此接收」时
+  `stopped_reason: 'human-accepted'` 且 `passed: true`，摘要里会标明「未经审核方通过」。
+- 返回体新增 `human`（`available/confirmed/mode/decisions/roadmap/notes/acceptanceFinal`）。
+  卡片与工作流页都会多出一块「👤 人工节点」：路线图、你在第几轮被问、你选的什么。
+- `test/smoke-human.mjs`：四个场景（先别动手 / 改写验收标准 / 第 3 轮升级拿到接收 / 问不到人时静默降级）。
+
+### 变化
+
+- `stopped_reason` 取值从 4 个变成 7 个：新增 `declined`、`human-accepted`、`human-stopped`。
+  客户端 `STOP_LABEL` 已同步，读不到时退回原样显示。
+- 问不到人（无 `userQuestions`、服务抛错、用户跳过、在子代理里被调用）时，两个节点整套静默跳过，
+  行为与 0.1.0 完全一致 —— 不会因为 UI 缺失而失败。
+
 ## 0.1.0 — 2026-12-04
 
 首个公开版本。

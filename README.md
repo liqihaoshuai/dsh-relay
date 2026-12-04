@@ -16,10 +16,11 @@ dsh-relay/
 ├── client.js           浏览器半边：工具行卡片 + 顶部「工作流」标签页
 ├── cordis.patch.yml    bundle 层配置（默认 worker / reviewer 路由）
 ├── package.json        含 dsh.bundle.patch 与 dsh.client
-└── test/               四个冒烟测试，不依赖 DSH 运行时
+└── test/               五个冒烟测试，不依赖 DSH 运行时
     ├── smoke-basic.mjs     注册、配置解析、指纹、结论归一化
     ├── smoke-rounds.mjs    多轮返修、终止条件
     ├── smoke-scope.mjs     scope 限定指纹范围（含对照组）
+    ├── smoke-human.mjs     确认清单 / 升级拍板 / 静默降级
     └── smoke-client.mjs    卡片与工作流页的渲染（桩掉 react 与 __ModuleLoader__）
 ```
 
@@ -29,18 +30,21 @@ dsh-relay/
 node test/smoke-basic.mjs
 node test/smoke-rounds.mjs
 node test/smoke-scope.mjs
+node test/smoke-human.mjs
 node test/smoke-client.mjs
 # 或一次跑完
 npm test
 ```
 
-四个脚本成功时退出码为 0，最后一行分别打印 `SMOKE OK` / `SCENARIO3 OK` / `SCENARIO4 OK` / `CARD SMOKE OK`。
+五个脚本成功时退出码为 0，最后一行分别打印 `SMOKE OK` / `SCENARIO3 OK` / `SCENARIO4 OK` / `SCENARIO-D OK` / `CARD SMOKE OK`。
 
 ## 它做什么
 
 一次 `relay` 调用内部跑完：
 
 ```
+① 确认清单（问人：开始 / 先别动手；人机节点；验收标准要不要改）
+   ↓ 你点了「开始执行」
 worker 子代理（完整代理：能读写文件、跑命令）
    ↓ 交付物
 工作区指纹比对（派活前 vs 派活后）
@@ -48,13 +52,17 @@ worker 子代理（完整代理：能读写文件、跑命令）
 reviewer 模型调用（无工具，只判定不施工）
    ↓ {"passed": false, "issues": [...]}
 不通过 → 带驳回意见续接 worker 重做 → 轮次 +1
-   ↓ 通过 / 轮次用尽 / 连续两轮零改动
+   ↓ 连续驳回达到阈值（默认 3）
+② 升级拍板（问人：继续 / 照此接收 / 到此为止 / 换执行者）
+   ↓ 通过 / 轮次用尽 / 连续两轮零改动 / 你喊停
 最终结论 + 每轮审核记录 + 交付报告
 ```
 
 主会话只看到最后那份结果，中间每一轮的子代理输出不会灌进上下文。
 
-## 三个关键设计
+两个问人的节点都需要宿主有 `userQuestions`（有 UI 就有）；没有、或在子代理里调用，都会静默跳过、照旧跑完。
+
+## 四个关键设计
 
 **1. `delivery: 'caller'`：审核环在工具内部闭环**
 
@@ -87,6 +95,36 @@ relay({
 ```
 
 限定后：范围外的改动不进证据；范围内的新增/修改/删除照常检测；范围目录**事先不存在**（worker 要新建整个目录）也能检测到。不传 `scope` 时才退回全量比对，那时审核方的提示语里也会标明"该目录可能被其他会话写入，无关改动不要计入"。
+
+## 人在环上（第二个人工节点）
+
+上面那条流程在两端各有一个「该问人了」的位置，默认都开着：
+
+```
+① 派发前确认清单 ── 问你：开始 / 先别动手；人机节点（要不要打断）；验收标准（要不要改）
+      ↓ 你点了「开始执行」
+   worker → reviewer → …
+      ↓ 被连续驳回 N 次（默认 3）
+② 升级拍板 ─────── 问你：继续（推荐）/ 我都改好了，照此接收 / 别跑了，到此为止 / 换一个执行者
+```
+
+**为什么加这两个点**：审核环自己转的时候，方向错了它会一路按轮次硬跑，三轮全废；而人只需要看一眼就能止损。反过来，每个小任务都被叫人来看，又变成了负担 —— 所以第二个人工节点的阈值可调，`escalateAfter: 0` 直接关掉。
+
+三件事必须说清楚：
+
+- **它不阻塞在你身上，除了这两个点。** 除此之外，所有轮次自动跑完。
+- **没有 `userQuestions` 服务时静默退回老行为**：确认清单跳过、升级节点跳过，派活照常。装在无 UI 的环境、或在子代理里调用 `relay`（子代理问不到活人），都不会因为问不到人而失败 —— 这一条有专门的冒烟测试（场景 D）。
+- **问不到人不等于失败**：抛错、超时、用户跳过，都按「继续重做」处理，不会把已经跑出来的东西扔掉。
+
+这是从 [MonarchAgents](https://github.com/hx2167564036-hash/MonarchAgents) 的「确认清单 + 连续打回 3 次自动升级呈报」搬过来的交互形态；不同之处在实现——它的 Cabinet 与 Minister 可以是同一个模型（真实归档里就是同一个），`relay` 的 reviewer 永远不能动手，且两者路由相同会挂 warning。
+
+配 `cordis.patch.yml`：
+
+```yaml
+        humanReview:
+          confirmBeforeStart: true   # false = 以前的行为，派了就送
+          escalateAfter: 3           # 0 = 关掉；上限 6
+```
 
 ## 安装
 
@@ -163,6 +201,9 @@ relay_routes()  →  { providers: [{ provider: "<厂商 A>", models: [...] }, { 
           maxFiles: 4000
           maxDepth: 8
           include: []                # 全局限定指纹范围，可被工具的 scope 参数覆盖
+        humanReview:
+          confirmBeforeStart: true   # 派发前先出确认清单；false = 派了就送
+          escalateAfter: 3           # 连续驳回几轮后请你拍板，0 = 关，上限 6
 ```
 
 **worker 和 reviewer 必须用不同厂商的模型。** 同源审核会自我确认 —— 这不是理论问题，同一个模型审自己刚写的东西，通过率明显偏高。插件在两者路由相同时会在结果里挂一条 `warning`。
@@ -197,11 +238,27 @@ relay_routes()  →  { providers: [{ provider: "<厂商 A>", models: [...] }, { 
   "history": [
     { "round": 1, "passed": false, "score": 45, "issues": [...], "changed_files": [...] }
   ],
-  "stopped_reason": "max-rounds"   // approved / max-rounds / no-progress / aborted
+  "stopped_reason": "human-accepted",
+  // approved / human-accepted / human-stopped / declined / max-rounds / no-progress / aborted
+  "human": {
+    "available": true,
+    "confirmed": true,               // 确认清单过没过
+    "mode": "threshold",             // always / threshold / off
+    "decisions": 1,                  // 你在这里被问了几次
+    "roadmap": ["确认清单：已过目", "轮次派发与独立审核", "连续驳回 3 轮后请你拍板"],
+    "notes": ["第 3 轮驳回后你选择了继续"],
+    "acceptanceFinal": "…"           // 如果确认清单上改了验收标准，这里是最终生效的那份
+  }
 }
 ```
 
-`stopped_reason` 很重要：`max-rounds` 说明没通过但轮次用完了，`no-progress` 说明执行者卡住了。两者都不该当成"差不多完成了"。
+`stopped_reason` 很重要：
+
+- `max-rounds` 说明没通过但轮次用完了，`no-progress` 说明执行者卡住了 —— 两者都不该当成"差不多完成了"
+- `human-accepted` 是你本人按下的「照此接收」，**没有经过审核方通过**，卡片上会分开标注
+- `declined` 是你在确认清单上选了「先别动手」，一个子代理都没起
+
+`human.decisions > 0` 表示这次至少有一次是人拍的板，与审核方自己判定的结果不是一个性质。
 
 ## 对话里的卡片
 

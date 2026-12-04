@@ -8,7 +8,7 @@
 //   服务取得：ctx.tools / ctx.subagents / ctx.llm / ctx.systemPrompt。
 //   因此本文件只依赖 Node 内置模块。
 //
-// 三个相对现成插件的差异点：
+// 四个相对现成插件的差异点：
 //   1. delivery: 'caller' —— 子代理结果由工具内部 await，不往父会话注入
 //      完成通知，审核环在工具内闭环，主模型上下文只看到最终结论。
 //   2. 审核方用 ctx.llm 直接发起一次无工具的模型调用：没有文件系统、没有
@@ -16,6 +16,10 @@
 //   3. 工作区指纹 —— 派活前后对 cwd 做 (size, mtime) 快照比对。worker 声称
 //      改好了但工作区没有任何变化时，把这件事作为证据交给审核方，堵掉
 //      "嘴上说做完了"。连续两轮指纹相同则提前终止，不空转。
+//   4. 人在环上 —— 派发前把这次派活的全部参数摊成一张清单请人过目；
+//      连续驳回达到阈值后停下来，让人选「再跑一轮 / 调整方案 / 照此接收」。
+//      人工节点走 userQuestions 服务，缺服务或调用方是子代理时安静降级，
+//      绝不因为「问不到人」把整次派活搞挂。
 
 import { readdir, stat } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
@@ -61,6 +65,7 @@ function normalizeConfig(raw) {
   const scan = source.workspaceScan !== null && typeof source.workspaceScan === 'object' ? source.workspaceScan : {}
   const worker = source.worker !== null && typeof source.worker === 'object' ? source.worker : {}
   const reviewer = source.reviewer !== null && typeof source.reviewer === 'object' ? source.reviewer : {}
+  const human = source.humanReview !== null && typeof source.humanReview === 'object' ? source.humanReview : {}
   const ignore = Array.isArray(scan.ignore) && scan.ignore.length > 0
     ? scan.ignore.filter((item) => typeof item === 'string' && item.length > 0)
     : DEFAULT_IGNORE
@@ -70,6 +75,12 @@ function normalizeConfig(raw) {
       ? source.subagentProvider
       : 'spawn',
     maxRounds: clampInt(source.maxRounds, 3, 1, 6),
+    humanReview: {
+      // 派发前把这次派活的参数摊成一张清单请人过目。关掉即回到「有没有人都照跑」。
+      confirmBeforeStart: human.confirmBeforeStart !== false,
+      // 连续被驳回这么多轮后停下来请人拍板；0 或负数 = 不升级，一直跑到轮次用尽。
+      escalateAfter: clampInt(human.escalateAfter, 3, 0, 6),
+    },
     worker: {
       provider: str(worker.provider),
       model: str(worker.model),
@@ -394,6 +405,249 @@ function resolveCwd(ctx, parent) {
   return ''
 }
 
+// ─────────────────────────────────────────────────────────── 人在环上
+//
+// 两处人工节点，都走 `userQuestions` 服务（不是 ctx.tools，所以与工具注册无关）：
+//   · 派发前的确认清单 —— 把这次派活的全部参数摊开，人点「开始」才动手；
+//   · 连续驳回后的升级 —— 人决定「再跑一轮 / 调整方案 / 照此接收」。
+//
+// 三条硬约束，决定了下面每个函数都要有兜底而不是抛错：
+//   1. `ask()` 只接受「确实是存活根代理」的调用方；从 worker 里再问人会被
+//      拒为 DELEGATED_CALLER。relay 本身可以被嵌套调用，所以这里的心理准备
+//      是「问不到人」属于正常路径，不是异常路径。
+//   2. 用户可能整批跳过：答案项的 selected 为空且无 custom。跳过 != 同意。
+//   3. 插件不得因为 UI 缺失而崩：没有 userQuestions 服务时全套静默降级。
+
+/** 人在环上的首选动作。升级时作为第一项，选它就默认继续。 */
+const CONTINUE_LABEL = '继续（Recommended）'
+
+/**
+ * 读取能问人的 `userQuestions` 服务。
+ * 兜底顺序：ctx.get('userQuestions') > ctx.userQuestions。
+ * @param {object} ctx cordis 上下文。
+ * @returns {object|undefined} 服务实例。
+ */
+function resolveUserQuestions(ctx) {
+  const direct = ctx?.userQuestions
+  if (direct !== undefined && direct !== null && typeof direct.ask === 'function') return direct
+  if (typeof ctx?.get === 'function') {
+    try {
+      const viaGet = ctx.get('userQuestions')
+      if (viaGet !== undefined && viaGet !== null && typeof viaGet.ask === 'function') return viaGet
+    } catch {
+      // ctx.get 在某些作用域下会抛：按「问不到人」处理。
+    }
+  }
+  return undefined
+}
+
+/**
+ * 判断当前调用方是不是子代理（子代理问不到人，没有必要发请求）。
+ * 只看持久化在 Session header 上的委派深度，不看运行时 options —— 后者在
+ * 根会话里也可能是 0，分不出层级。
+ * @param {object} parent 父代理。
+ * @returns {boolean} true 表示处在子代理层级。
+ */
+function isDelegatedCaller(parent) {
+  const depth = parent?.session?.header?.delegationDepth
+  return typeof depth === 'number' && Number.isSafeInteger(depth) && depth > 0
+}
+
+/**
+ * 把一次请求的人机问答包成「绝不抛错」的一层。
+ *
+ * 技术实现上的坑：`askUserQuestion` 的 schema 要模型给 questions，
+ * 而我们这边是插件自己问，所以直接调服务、不经过工具。服务抛的错码
+ * （ASK_ABORTED / CALLER_NOT_LIVE / DELEGATED_CALLER / NO_PROVIDER…）
+ * 在「问不到」这条线上是等价的，全部折算成一个 outcome 返回。
+ * @param {object} params 参数集合。
+ * @returns {Promise<{status: string, answers: Array<object>, message: string}>}
+ *   status 取值：answered / skipped / unavailable / aborted / failed。
+ */
+async function askHuman(params) {
+  const { service, request, parent, signal } = params
+  if (service === undefined) {
+    return { status: 'unavailable', answers: [], message: '当前运行环境没有用户交互服务（userQuestions），无法询问你，已按默认继续。' }
+  }
+  if (isDelegatedCaller(parent)) {
+    return { status: 'unavailable', answers: [], message: 'relay 正在子代理里被调用，子代理不能向人类发问，已按默认继续。' }
+  }
+  if (signal?.aborted === true) {
+    return { status: 'aborted', answers: [], message: '这次派活已经被取消，问题没有发出。' }
+  }
+  try {
+    const answer = await service.ask({
+      questions: request.questions,
+      agent: parent,
+      ...signal === undefined ? {} : { signal },
+    })
+    const answers = Array.isArray(answer?.answers) ? answer.answers : []
+    return { status: 'answered', answers, message: '' }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const code = typeof error?.code === 'string' ? error.code : ''
+    if (code === 'ASK_ABORTED' || signal?.aborted === true) {
+      return { status: 'aborted', answers: [], message }
+    }
+    // CONTINUED 之后才能回答、没有人接水管…：都属于「问不到人」，不是派活失败。
+    return { status: 'unavailable', answers: [], message }
+  }
+}
+
+/**
+ * 从一批答案里取某个问题的作答。
+ * @param {Array<object>} answers 服务回传的答案项。
+ * @param {string} id 问题 id。
+ * @returns {{selected: string[], custom: string, skipped: boolean}}
+ */
+function answerOf(answers, id) {
+  const hit = Array.isArray(answers)
+    ? answers.find((item) => item !== null && typeof item === 'object' && item?.id === id)
+    : undefined
+  const selected = Array.isArray(hit?.selected) ? hit.selected.filter((item) => typeof item === 'string') : []
+  const custom = typeof hit?.custom === 'string' ? hit.custom : ''
+  return { selected, custom, skipped: selected.length === 0 && custom.trim().length === 0 }
+}
+
+/**
+ * 把「派发前的确认清单」摊给人类看。
+ *
+ * 设计意图来自实际踩过的坑：写错一个 routing id，模型不会告诉你——
+ * 它会直接跑起来，跑完才发现派错了人。所以清单里除了任务内容，还必须
+ * 把人一眼能挑出错的东西（模型、轮次、指纹范围、要不要问人）都写出来。
+ * @param {object} params 参数集合。
+ * @returns {Promise<{outcome: string, note: string, role: string}>}
+ *   outcome 取值：started / stopped / unavailable / aborted。
+ */
+async function confirmBeforeStart(params) {
+  const { service, task, acceptance, context, workerRoute, reviewerRoute, maxRounds, scanScope, parent, signal } = params
+  const request = {
+    questions: [
+      {
+        id: 'relay-dispatch',
+        header: '确认清单',
+        question: `即将派第 1 轮：worker=${workerRoute} reviewer=${reviewerRoute}，最多 ${maxRounds} 轮。现在开始吗？`,
+        detail: [
+          `【任务】\n${clip(task, 1200)}`,
+          `【验收标准】\n${acceptance.length > 0 ? clip(acceptance, 800) : '（未填写 —— 审核方只能凭任务本身判断，容易放水）'}`,
+          context.length > 0 ? `【补充上下文】\n${clip(context, 600)}` : '',
+          `【指纹范围】${scanScope.length > 0 ? scanScope.join('、') : '整个工作目录'}`,
+        ].filter((line) => line.length > 0).join('\n\n'),
+        options: [
+          { label: '开始执行', description: '派给 worker 动手，每轮产出后由 reviewer 判定。' },
+          { label: '先别动手', description: '这次不派活，把上面的清单再返给我调整。' },
+        ],
+      },
+      {
+        id: 'relay-human',
+        header: '人机节点',
+        question: '跑到一半被连续驳回时，要不要停下来问你的意见？',
+        options: [
+          { label: '要，被驳回就问我', description: '推荐。每次审核驳回后都征求你的意见，避免继续替错误方向干活。' },
+          { label: '只在连续驳回时问', description: '前两轮自动重做，第 3 轮起仍不通过才停下来。' },
+          { label: '不用问，一路跑到通过或轮次用尽', description: '最省事，也最容易在错误方向上连跑满轮次。' },
+        ],
+      },
+      {
+        id: 'relay-acceptance',
+        header: '验收标准',
+        question: acceptance.length > 0
+          ? '下面是这次交给审核方的验收标准。要改吗？'
+          : '你还没写验收标准。要么现在补，要么承认审核方只能凭任务本身判断。',
+        detail: acceptance.length > 0 ? clip(acceptance, 800) : '（空）',
+        options: [
+          { label: '就这么办', description: '按上面的内容交给审核方。' },
+          { label: '我来改', description: '用自由文本写下真正的验收标准，它会覆盖这次的 acceptance。' },
+        ],
+      },
+    ],
+  }
+  const result = await askHuman({ service, request, parent, signal })
+  if (result.status === 'aborted') return { outcome: 'aborted', note: '派活已取消，没有发出确认请求。' }
+  if (result.status !== 'answered') return { outcome: 'unavailable', note: result.message === '' ? '没有联系上你，按默认继续。' : result.message }
+
+  const dispatch = answerOf(result.answers, 'relay-dispatch')
+  const human = answerOf(result.answers, 'relay-human')
+  const acceptanceAnswer = answerOf(result.answers, 'relay-acceptance')
+
+  const notes = []
+  if (dispatch.skipped) {
+    notes.push('你跳过了派发确认，按「已经开始」继续。')
+  } else if (dispatch.selected.length > 0 && dispatch.selected[0] !== '开始执行') {
+    return { outcome: 'stopped', note: '你在确认清单上选择了「先别动手」，这次没有派活。', role: '' }
+  }
+
+  // 默认与配置同义：没作答就按「只在连续驳回时才打断我」。
+  let mode = 'threshold'
+  if (!human.skipped && human.selected.length > 0) {
+    const picked = human.selected[0]
+    if (picked.startsWith('要，被驳回就问我')) mode = 'always'
+    else if (picked.startsWith('不用问')) mode = 'off'
+  }
+  if (human.skipped) notes.push('人机节点你没有作答，按「连续驳回才问」处理。')
+
+  let acceptanceOverride = ''
+  if (!acceptanceAnswer.skipped) {
+    if (acceptanceAnswer.custom.trim().length > 0) {
+      acceptanceOverride = acceptanceAnswer.custom.trim()
+      notes.push('你改写了验收标准，改后的内容将作为唯一验收口径。')
+    } else if (acceptanceAnswer.selected.length > 0 && acceptanceAnswer.selected[0] !== '就这么办') {
+      return { outcome: 'stopped', note: '你选择了要改验收标准但没有给出内容，这次没有派活。', role: '' }
+    }
+  }
+  return { outcome: 'started', note: notes.join(' '), mode, acceptanceOverride }
+}
+
+/**
+ * 连续驳回到阈值之后，把决定权交回人类。
+ * @param {object} params 参数集合。
+ * @returns {Promise<{outcome: string, note: string, guidance: string}>}
+ *   outcome 取值：continue / accept / stop / unavailable / aborted。
+ */
+async function escalateToHuman(params) {
+  const { service, task, history, canContinue, parent, signal } = params
+  const last = Array.isArray(history) && history.length > 0 ? history[history.length - 1] : undefined
+  const issues = Array.isArray(last?.issues) ? last.issues : []
+  const options = []
+  if (canContinue) {
+    options.push({ label: CONTINUE_LABEL, description: '带着下面这轮的驳回意见再跑一轮。' })
+  }
+  options.push(
+    { label: '我都改好了，照此接收', description: '不再请审核方判定，直接把当前产物当成品交上来，并标注经过你本人确认。' },
+    { label: '别跑了，到此为止', description: '停下来，把已产出的内容和未解决的问题原样交给我。' },
+  )
+  if (canContinue) {
+    options.push({ label: '换一个执行者再跑', description: '告诉我改成哪个 provider/model，我用新的路由接着重做。' })
+  }
+  const request = {
+    questions: [
+      {
+        id: 'relay-escalate',
+        header: '需要你拍板',
+        question: `已连续驳回 ${history.length} 轮，最后一轮的结论是：${last?.summary || '（无）'}。接下来怎么办？`,
+        detail: [
+          `【任务】\n${clip(task, 900)}`,
+          `【最后一轮的问题】\n${issues.length > 0 ? clip(renderIssues(issues), 1400) : '（审核方没有列出问题）'}`,
+        ].join('\n\n'),
+        options,
+      },
+    ],
+  }
+  const result = await askHuman({ service, request, parent, signal })
+  if (result.status === 'aborted') return { outcome: 'stop', note: '这次派活被取消了。', guidance: '' }
+  if (result.status !== 'answered') return { outcome: 'unavailable', note: result.message === '' ? '没有答话' : result.message, guidance: '' }
+
+  const item = answerOf(result.answers, 'relay-escalate')
+  if (item.skipped) return { outcome: 'unavailable', note: '你跳过了这次升级询问', guidance: '' }
+  if (item.custom.trim().length > 0) return { outcome: 'continue', note: '你补充了意见。', guidance: item.custom.trim() }
+  const choice = item.selected[0] ?? ''
+  if (choice.startsWith('我都改好了')) return { outcome: 'accept', note: '你本人确认接收当前产物。', guidance: '' }
+  if (choice.startsWith('别跑了')) return { outcome: 'stop', note: '你选择了到此为止。', guidance: '' }
+  if (choice.startsWith('换一个执行者')) return { outcome: 'stop', note: '你要换执行者，这次先停。', guidance: 'SWITCH' }
+  if (choice.startsWith('继续')) return { outcome: 'continue', note: '你选择了继续重做。', guidance: '' }
+  return { outcome: 'stop', note: '不认识的选择，按停止处理。', guidance: '' }
+}
+
 /**
  * 组装某一轮的 worker 用户消息。
  * @param {{task: string, acceptance: string, context: string, cwd: string}} input 任务输入。
@@ -702,8 +956,21 @@ export function apply(ctx, rawConfig) {
           additionalProperties: false,
         },
       },
-      stopped_reason: { type: 'string', description: '为什么停下：approved / max-rounds / no-progress / aborted。' },
+      stopped_reason: { type: 'string', description: '为什么停下：approved / human-accepted / human-stopped / declined / max-rounds / no-progress / aborted。' },
       warning: { type: 'string', description: '需要提醒用户的地方，例如 worker 与 reviewer 用了同一个模型。' },
+      human: {
+        type: 'object',
+        description: '人在环上的执行情况：谁在哪一步被问到、问了什么、答了什么。',
+        properties: {
+          available: { type: 'boolean', description: '当前环境能不能问到人。' },
+          confirmed: { type: 'boolean', description: '派发前的确认清单是否真的过目了。' },
+          mode: { type: 'string', description: '被驳回后何时征求人意见：always / threshold / off。' },
+          decisions: { type: 'integer', description: '实际由人拍板的次数。' },
+          roadmap: { type: 'array', items: { type: 'string' }, description: '两个人机节点分别走到哪了。' },
+          notes: { type: 'array', items: { type: 'string' }, description: '人说过的话与选择。' },
+          acceptanceFinal: { type: 'string', description: '最终交给审核方的验收标准（可能被你在确认清单里改写）。' },
+        },
+      },
     },
     required: ['passed', 'rounds', 'worker_route', 'reviewer_route', 'summary', 'answer', 'history', 'stopped_reason'],
     additionalProperties: false,
@@ -724,6 +991,12 @@ export function apply(ctx, rawConfig) {
       '',
       '建议把 acceptance 写具体（可检查的条件），并让 reviewer 与 worker 用不同厂商的模型。',
       '路由不确定时先调用 relay_routes 看可用 provider/model。',
+      '',
+      '人工节点（MonarchAgents 那套「确认清单 + 升级拍板」）：',
+      '· 派发前先给用户一份确认清单（任务、验收标准、指纹范围、两条路由、轮次），可当场改验收标准、选择人机节点何时介入。',
+      '· 人机节点有三种：每次驳回都问 / 连续驳回 N 轮才问 / 不问。',
+      '· 被问到时可选择：继续重做、我都改好了照此接收（你的拍板权威高于审核方）、别跑了到此为止、换一个执行者。',
+      '· 问不到人（浏览器端不可用、子代理里调用、用户跳过）时一律静默降级为原来的无人值守行为，不会让任务失败。',
     ].join('\n'),
     parameters: relayParameters,
     output: {
@@ -734,6 +1007,15 @@ export function apply(ctx, rawConfig) {
         lines.push(`${passed ? '✅ 审核通过' : '❌ 未通过'}（${value?.rounds ?? 0} 轮，停止原因：${value?.stopped_reason ?? '未知'}）`)
         lines.push(`worker: ${value?.worker_route ?? '?'}　reviewer: ${value?.reviewer_route ?? '?'}`)
         if (value?.warning) lines.push(`⚠️ ${value.warning}`)
+        const human = value?.human
+        if (human !== undefined && human !== null && typeof human === 'object') {
+          lines.push('\n👤 人工节点')
+          for (const step of Array.isArray(human.roadmap) ? human.roadmap : []) lines.push(`  · ${step}`)
+          if (human.acceptanceFinal !== undefined && human.acceptanceFinal !== '') {
+            lines.push(`  · 最终验收标准：${clip(human.acceptanceFinal, 300)}`)
+          }
+          for (const note of Array.isArray(human.notes) ? human.notes : []) lines.push(`  · ${note}`)
+        }
         const history = Array.isArray(value?.history) ? value.history : []
         for (const entry of history) {
           const mark = entry.passed ? '通过' : '驳回'
@@ -766,6 +1048,20 @@ export function apply(ctx, rawConfig) {
           summaryShort: clip((typeof value?.summary === 'string' ? value.summary : '').replace(/\s+/g, ' ').trim(), 80),
           answer: clip(typeof value?.answer === 'string' ? value.answer : '', 4000),
           warning: typeof value?.warning === 'string' ? clip(value.warning, 300) : '',
+          human: (() => {
+            const raw = value?.human
+            if (raw === null || raw === undefined || typeof raw !== 'object') {
+              return { available: false, confirmed: false, mode: '', decisions: 0, roadmap: [], notes: [] }
+            }
+            return {
+              available: raw.available === true,
+              confirmed: raw.confirmed === true,
+              mode: typeof raw.mode === 'string' ? raw.mode : '',
+              decisions: typeof raw.decisions === 'number' ? raw.decisions : 0,
+              roadmap: (Array.isArray(raw.roadmap) ? raw.roadmap : []).slice(0, 6).map((step) => clip(String(step), 160)),
+              notes: (Array.isArray(raw.notes) ? raw.notes : []).slice(-8).map((note) => clip(String(note), 200)),
+            }
+          })(),
           rounds_detail: history.slice(0, 12).map((entry) => {
             const issues = Array.isArray(entry?.issues) ? entry.issues : []
             const files = [
@@ -831,6 +1127,79 @@ export function apply(ctx, rawConfig) {
 
       log?.info?.(`relay 开始：worker=${workerRouteLabel} reviewer=${reviewerRouteLabel} maxRounds=${maxRounds}`)
 
+      // ── 第一个人工节点：派发前的确认清单 ─────────────────────────────
+      // 只看「这次是不是要问人」：问不到人、被跳过、本来就是关的，都直接往下走。
+      const humanService = resolveUserQuestions(ctx)
+      const humanAvailable = humanService !== undefined && !isDelegatedCaller(parent)
+      const confirmEnabled = config.humanReview.confirmBeforeStart && humanAvailable
+      let humanNotes = []
+      let humanMode = 'threshold'
+      let acceptanceFinal = acceptance
+      let confirmed = false
+
+      if (confirmEnabled) {
+        const confirmedResult = await confirmBeforeStart({
+          service: humanService,
+          task,
+          acceptance,
+          context: contextText,
+          workerRoute: workerRouteLabel,
+          reviewerRoute: reviewerRouteLabel,
+          maxRounds,
+          scanScope,
+          parent,
+          signal,
+        })
+        if (confirmedResult.outcome === 'aborted' || confirmedResult.outcome === 'stopped') {
+          return {
+            passed: false,
+            rounds: 0,
+            worker_route: workerRouteLabel,
+            reviewer_route: reviewerRouteLabel,
+            summary: confirmedResult.note,
+            answer: '',
+            history: [],
+            stopped_reason: 'declined',
+            human: {
+              available: true,
+              roadmap: ['确认清单：你选择了先别动手', '不派发'],
+              notes: [confirmedResult.note],
+              mode: '',
+              confirmed: false,
+              decisions: 0,
+              acceptanceFinal: acceptance,
+            },
+          }
+        }
+        if (confirmedResult.outcome === 'started') {
+          confirmed = true
+          if (typeof confirmedResult.acceptanceOverride === 'string' && confirmedResult.acceptanceOverride.length > 0) {
+            acceptanceFinal = confirmedResult.acceptanceOverride
+            input.acceptance = acceptanceFinal
+          }
+          if (typeof confirmedResult.mode === 'string' && confirmedResult.mode.length > 0) humanMode = confirmedResult.mode
+          if (confirmedResult.note.length > 0) humanNotes = confirmedResult.note.split('\n').filter((line) => line.length > 0)
+        }
+      }
+
+      const human = {
+        available: humanAvailable,
+        roadmap: [
+          confirmEnabled
+            ? (confirmed ? '确认清单：已过目' : '确认清单：未通过，未派发')
+            : `确认清单：${config.humanReview.confirmBeforeStart ? '问不到人，跳过' : '已关闭'}`,
+          '轮次派发与独立审核',
+          config.humanReview.escalateAfter > 0 && humanAvailable
+            ? `连续驳回 ${config.humanReview.escalateAfter} 轮后请你拍板`
+            : '驳回后自动重做，不打断你',
+        ],
+        notes: humanNotes,
+        mode: humanMode,
+        confirmed,
+      }
+      let humanDecisions = 0
+      let lastHumanNote = ''
+
       const baseline = scanEnabled && cwd
         ? await snapshotWorkspace(cwd, scanOptions, signal)
         : undefined
@@ -842,6 +1211,7 @@ export function apply(ctx, rawConfig) {
       let stoppedReason = 'max-rounds'
       let passed = false
       let finalSummary = ''
+      let rejectedInARow = 0
 
       for (let round = 1; round <= maxRounds; round += 1) {
         signal?.throwIfAborted?.()
@@ -927,9 +1297,53 @@ export function apply(ctx, rawConfig) {
         if (baseline !== undefined && nextBaseline !== undefined) {
           baseline.files = nextBaseline.files
         }
+
+        // ── 第二个人工节点：连续驳回达到阈值后请人拍板 ───────────────────
+        rejectedInARow += 1
+        const threshold = config.humanReview.escalateAfter
+        const reached = threshold > 0 && rejectedInARow >= threshold
+        // 「每次驳回都问」= 阈值 1；「只在连续才问」按配置；关掉的问不到也就没有。
+        const shouldAsk = humanAvailable && humanMode !== 'off' && (humanMode === 'always' ? true : reached)
+        if (!shouldAsk) continue
+
+        const decision = await escalateToHuman({
+          service: humanService,
+          task,
+          history,
+          canContinue: round < maxRounds,
+          parent,
+          signal,
+        })
+        humanDecisions += 1
+        if (decision.note.length > 0) lastHumanNote = decision.note
+
+        if (decision.outcome === 'accept') {
+          passed = true
+          stoppedReason = 'human-accepted'
+          finalSummary = `${finalSummary}（由你本人确认接收，未经审核方通过）`
+          rejectedInARow = 0
+          break
+        }
+        if (decision.outcome === 'continue') {
+          human.notes = [...human.notes, `第 ${round} 轮驳回后你选择了继续${decision.guidance ? `：${clip(decision.guidance, 300)}` : ''}`]
+          if (decision.guidance.length > 0) human.notes = [...human.notes].slice(-6)
+          rejectedInARow = 0
+          continue
+        }
+        // 问不到人（浏览器端断线、用户跳过）不该毁掉这次派活：静默降级继续重做。
+        if (decision.outcome === 'unavailable') {
+          human.notes = [...human.notes, `第 ${round} 轮想请你拍板但没问到人，按继续重做处理。`]
+          rejectedInARow = 0
+          continue
+        }
+        // stop / aborted / unavailable(问不到人时 escalateToHuman 也会返回 stop)
+        stoppedReason = 'human-stopped'
+        finalSummary = decision.note.length > 0 ? `${finalSummary}（${decision.note}）` : finalSummary
+        break
       }
 
       if (signal?.aborted) stoppedReason = 'aborted'
+      human.notes = [...human.notes, ...lastHumanNote.length > 0 ? [lastHumanNote] : []]
 
       return {
         passed,
@@ -941,6 +1355,11 @@ export function apply(ctx, rawConfig) {
         history,
         stopped_reason: stoppedReason,
         ...warning ? { warning } : {},
+        human: {
+          ...human,
+          decisions: humanDecisions,
+          acceptanceFinal,
+        },
       }
     },
   }

@@ -1,7 +1,7 @@
 {
   "name": "dsh-relay",
-  "version": "0.1.0",
-  "description": "DSH 审核返修环插件：把任务派给独立子代理执行，再由另一个厂商的模型独立审核，不通过就带驳回意见打回重做，直到通过或轮次用尽。",
+  "version": "0.2.0",
+  "description": "DSH 审核返修环插件：把任务派给独立子代理执行，再由另一个厂商的模型独立审核，不通过就带驳回意见打回重做，直到通过或轮次用尽。派发前出确认清单、连续驳回后升级给人拍板。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -20,8 +20,8 @@
     "test/"
   ],
   "scripts": {
-    "test": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-client.mjs",
-    "test:host": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs",
+    "test": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-human.mjs && node test/smoke-client.mjs",
+    "test:host": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-human.mjs",
     "test:client": "node test/smoke-client.mjs"
   },
   "engines": {
