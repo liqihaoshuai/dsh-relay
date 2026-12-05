@@ -25,7 +25,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 
 export const name = 'relay'
-export const inject = ['tools', 'subagents', 'llm', 'systemPrompt', 'userQuestions']
+export const inject = ['tools', 'subagents', 'llm', 'systemPrompt']
 
 /** 扫描工作区指纹时默认跳过的目录名。 */
 const DEFAULT_IGNORE = [
