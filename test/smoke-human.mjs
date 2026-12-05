@@ -38,18 +38,20 @@ function fixture(options) {
     workerCalls: 0,
     reviewerCalls: 0,
   }
+  const userQuestions = {
+    async ask(request) {
+      state.questions.push(request)
+      const next = state.queue.shift()
+      if (next === undefined) throw new Error('夹具里没有更多答案了')
+      return { answers: answersOf(next(request)) }
+    },
+  }
   const ctx = {
     logger: () => ({ warn() {}, info() {}, debug() {} }),
     effect(fn) { fn(); return () => {} },
     tools: { register(def) { state.registered.push(def); return () => {} } },
-    userQuestions: {
-      async ask(request) {
-        state.questions.push(request)
-        const next = state.queue.shift()
-        if (next === undefined) throw new Error('夹具里没有更多答案了')
-        return { answers: answersOf(next(request)) }
-      },
-    },
+    // 真实 Cordis 通过 ctx.get(name) 取服务；插件现在只走这条路。
+    get(name) { return name === 'userQuestions' ? userQuestions : undefined },
     systemPrompt: { section: () => () => {}, getSectionOrder: () => 2800, getContextOrder: () => 120 },
     llm: {
       async resolveCallConfig(c) { return c },
@@ -82,6 +84,7 @@ function fixture(options) {
     },
   }
   mod.apply(ctx, { humanReview: { escalateAfter: 3 } })
+  state.ctx = ctx
   state.relay = state.registered.find((d) => d.name === 'relay')
   return state
 }
@@ -157,6 +160,38 @@ function fixture(options) {
   if (out.stopped_reason !== 'max-rounds') throw new Error(`D: 期望 max-rounds，实际 ${out.stopped_reason}`)
   if (out.human.available !== true) throw new Error('D: 服务在，只是这次调用失败')
   console.log('SCENARIO-D OK')
+}
+
+// ── 场景 E：Cordis 代理 ctx 上直接读 userQuestions 属性会抛 ─────────────
+// 回归：曾因 ctx.userQuestions 直接访问报
+// `cannot get property "userQuestions" without inject`，让 relay 调用全挂。
+// 插件改为只走 ctx.get() 并把异常兜成「问不到人」，这里模拟同样的代理行为。
+{
+  const st = fixture({ answers: [() => answer('relay-dispatch', '开始执行')] })
+  const proxyCtx = new Proxy(st.ctx, {
+    get(target, prop, receiver) {
+      if (prop === 'userQuestions') throw new Error('cannot get property "userQuestions" without inject')
+      if (prop === 'get') return (key) => target.get(key)
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  const defs = []
+  proxyCtx.tools = { register(def) { defs.push(def); return () => {} } }
+  proxyCtx.effect = (fn) => { fn(); return () => {} }
+  mod.apply(proxyCtx, {})
+  const relayDef = defs.find((d) => d.name === 'relay')
+  let threw = ''
+  let out
+  try {
+    out = await relayDef.execute({ task: '代理属性访问回归', max_rounds: 1 }, exec())
+  } catch (error) {
+    threw = error instanceof Error ? error.message : String(error)
+  }
+  console.log('E', JSON.stringify({ threw, rounds: out?.rounds, stopped: out?.stopped_reason }))
+  if (threw.includes('without inject')) throw new Error(`E: 又冒出了 inject 错误：${threw}`)
+  if (threw !== '') throw new Error(`E: 不该抛异常，实际：${threw}`)
+  if (out.rounds !== 1) throw new Error(`E: 兜底后应照常跑完 1 轮，实际 ${out.rounds}`)
+  console.log('SCENARIO-E OK')
 }
 
 await rm(dir, { recursive: true, force: true })

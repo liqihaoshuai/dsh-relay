@@ -25,7 +25,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 
 export const name = 'relay'
-export const inject = ['tools', 'subagents', 'llm', 'systemPrompt']
+export const inject = ['tools', 'subagents', 'llm', 'systemPrompt', 'userQuestions']
 
 /** 扫描工作区指纹时默认跳过的目录名。 */
 const DEFAULT_IGNORE = [
@@ -423,20 +423,22 @@ const CONTINUE_LABEL = '继续（Recommended）'
 
 /**
  * 读取能问人的 `userQuestions` 服务。
- * 兜底顺序：ctx.get('userQuestions') > ctx.userQuestions。
+ *
+ * 注意：Cordis 的 ctx 是代理，读取未在 inject 中声明的属性会直接抛
+ * `cannot get property "userQuestions" without inject`。所以这里只走
+ * `ctx.get()`，并把任何异常都兜成「问不到人」—— 绝不让问人这件事
+ * 反过来把整次派活搞挂。
  * @param {object} ctx cordis 上下文。
  * @returns {object|undefined} 服务实例。
  */
 function resolveUserQuestions(ctx) {
-  const direct = ctx?.userQuestions
-  if (direct !== undefined && direct !== null && typeof direct.ask === 'function') return direct
-  if (typeof ctx?.get === 'function') {
-    try {
-      const viaGet = ctx.get('userQuestions')
-      if (viaGet !== undefined && viaGet !== null && typeof viaGet.ask === 'function') return viaGet
-    } catch {
-      // ctx.get 在某些作用域下会抛：按「问不到人」处理。
+  try {
+    if (typeof ctx?.get === 'function') {
+      const service = ctx.get('userQuestions')
+      if (service !== undefined && service !== null && typeof service.ask === 'function') return service
     }
+  } catch {
+    // 服务不存在、未注入、或上下文不活跃：一律按「问不到人」处理。
   }
   return undefined
 }
