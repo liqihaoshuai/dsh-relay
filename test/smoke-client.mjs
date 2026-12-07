@@ -134,6 +134,9 @@ const meta = {
         { severity: 'minor', problem: '缺少注释', hint: '' },
       ],
       files: [],
+      workerRoute: 'workbuddy/minimax-m4',
+      reviewerRoute: 'yg/gpt-5.6-sol',
+      report: '第 1 轮报告：我新建了 dialogPosition.ts，共 1761 字节。',
     },
     {
       round: 2,
@@ -143,6 +146,9 @@ const meta = {
       changeCount: 3,
       issues: [],
       files: ['relay-e2e/card-demo.txt'],
+      workerRoute: 'workbuddy-global/deepseek-v4.1-flash',
+      reviewerRoute: 'yg/gpt-5.6-sol',
+      report: '第 2 轮报告：补上了缺失的注释并跑通构建。',
     },
   ],
 }
@@ -172,6 +178,19 @@ const cases = [
     useDisclosure: makeUseDisclosure(false),
   }],
   ['没有注入 useDisclosure（走 useState 兜底）', { phase: 'result', block: { isError: false, args: fakeArgs(), meta } }],
+  // 注入存在但返回值不合约：必须回落到内部 useState，而不是崩掉
+  ['注入返回空对象（走 useState 兜底）', {
+    phase: 'result', block: { isError: false, args: fakeArgs(), meta },
+    useDisclosure: () => ({}),
+  }],
+  ['注入返回 null（走 useState 兜底）', {
+    phase: 'result', block: { isError: false, args: fakeArgs(), meta },
+    useDisclosure: () => null,
+  }],
+  ['注入函数本身抛错时不崩', {
+    phase: 'result', block: { isError: false, args: fakeArgs(), meta },
+    useDisclosure: () => { throw new Error('disclosure unavailable') },
+  }],
   ['meta 形状异常', {
     phase: 'result',
     block: { isError: false, args: fakeArgs(), meta: { kind: 'relay', rounds: 'x', rounds_detail: 'nope', issues: 5 } },
@@ -242,14 +261,20 @@ for (const [label, useChat] of workflowCases) {
   }
 }
 
-// 工作流展开态文案
+// 工作流第一级：全部子模型调用（每轮一条），不再是一行一次 relay
 hookCursor = 0
 hookState.length = 0
 const workflowTree = expand(WorkflowView({ useChat: fakeUseChat(makeChatSnapshot({ 'tool-1': relayCallNode })), sessionId: 's1' }))
 const workflowFlat = JSON.stringify(workflowTree, (key, value) => (typeof value === 'function' ? undefined : value))
-for (const expected of ['工作流', '共 1 次派活 · 1 次通过', '2 轮通过', '在 relay-e2e 下创建 card-demo.txt', 'workbuddy/deepseek-v4.1-flash → yg/gpt-5.6-sol']) {
+for (const expected of [
+  '子模型调用',
+  '2 个子模型 · 1 次 relay 派活 · 1 次通过',
+  '第 1 轮', '第 2 轮',
+  'minimax-m4', 'deepseek-v4.1-flash',
+  '在 relay-e2e 下创建 card-demo.txt',
+]) {
   if (!workflowFlat.includes(expected)) {
-    console.error(`FAIL 工作流缺少文案: ${expected}`)
+    console.error(`FAIL 子模型调用列表缺少文案: ${expected}`)
     process.exitCode = 1
   }
 }
@@ -257,8 +282,8 @@ for (const expected of ['工作流', '共 1 次派活 · 1 次通过', '2 轮通
 // 空态文案
 const emptyTree = expand(WorkflowView({ useChat: fakeUseChat(makeChatSnapshot({})), sessionId: 's1' }))
 const emptyFlat = JSON.stringify(emptyTree, (key, value) => (typeof value === 'function' ? undefined : value))
-if (!emptyFlat.includes('本会话还没有 relay 调用')) {
-  console.error('FAIL 工作流空态缺少文案')
+if (!emptyFlat.includes('本会话还没有子模型调用')) {
+  console.error('FAIL 子模型调用空态缺少文案')
   process.exitCode = 1
 }
 
@@ -335,6 +360,293 @@ for (const [stopped, text] of Object.entries(STOP_TEXT)) {
   }
   if (!flatLegacy.includes('轮次时间线')) {
     console.error('FAIL 没有 human 字段时把轮次时间线也弄丢了')
+    process.exitCode = 1
+  }
+}
+
+// ---- 工作流页：卡片式列表，点开看逐轮实际情况 -------------------------------
+{
+  hookCursor = 0
+  hookState.length = 0
+  const wf = expand(WorkflowView({ useChat: fakeUseChat(makeChatSnapshot({ 'tool-1': relayCallNode })), sessionId: 's1' }))
+  const wfFlat = JSON.stringify(wf, (key, value) => (typeof value === 'function' ? undefined : value))
+  for (const expected of [
+    '个子模型', '点击任意一条展开这一轮的全部情况',
+  ]) {
+    if (!wfFlat.includes(expected)) {
+      console.error(`FAIL 子模型调用页缺少文案: ${expected}`)
+      process.exitCode = 1
+    }
+  }
+}
+
+// ---- 每轮卡片：展开后必须看到当轮模型与执行者报告 ---------------------------
+{
+  const roundRow = (row, index, expanded) => {
+    hookCursor = 0
+    hookState.length = 0
+    // 直接调用 RoundRow 拿树：它内部用 useOpenState，靠桩注入展开态
+    return expand(RelayView({
+      phase: 'result',
+      block: {
+        isError: false,
+        args: fakeArgs(),
+        meta: { ...meta, rounds_detail: [row] },
+      },
+      useDisclosure: makeUseDisclosure(expanded),
+    }))
+  }
+  const firstRound = meta.rounds_detail[0]
+  const flatRound = JSON.stringify(roundRow(firstRound, 0, true), (key, value) => (typeof value === 'function' ? undefined : value))
+  for (const expected of [
+    '执行者本轮报告', firstRound.report, firstRound.workerRoute, firstRound.reviewerRoute,
+  ]) {
+    if (!flatRound.includes(expected)) {
+      console.error(`FAIL 轮次卡片缺少: ${expected}`)
+      process.exitCode = 1
+    }
+  }
+  // 没有 report 字段的旧数据不得崩，也不该出现「执行者本轮报告」标题
+  const legacyRound = { round: 1, passed: false, summary: '旧数据', changeCount: 0, issues: [], files: [] }
+  const flatLegacyRound = JSON.stringify(roundRow(legacyRound, 0, true), (key, value) => (typeof value === 'function' ? undefined : value))
+  if (flatLegacyRound.includes('执行者本轮报告')) {
+    console.error('FAIL 旧轮次数据不应渲染报告标题')
+    process.exitCode = 1
+  }
+}
+
+// ---- 点开一条子模型调用，必须看到这一轮的报告与审核结论 ---------------------
+{
+  hookCursor = 0
+  hookState.length = 0
+  // 先渲染 WorkflowView 拿到 run 列表，再直接调用 SubagentRun 展开态
+  const wfNode = WorkflowView({ useChat: fakeUseChat(makeChatSnapshot({ 'tool-1': relayCallNode })), sessionId: 's1' })
+  const runs = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node === 'boolean') return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node !== 'object') return
+    if (node.type !== undefined && node.type.name === 'SubagentRun') { runs.push(node.props.run); return }
+    if (Array.isArray(node.children)) { for (const child of node.children) walk(child) }
+  }
+  walk(wfNode)
+  if (runs.length !== 2) {
+    console.error(`FAIL 期望 2 条子模型调用，实际 ${runs.length}`)
+    process.exitCode = 1
+  } else {
+    const expandedFlat = JSON.stringify(
+      expand(RelayView({
+        phase: 'result',
+        block: { isError: false, args: fakeArgs(), meta: { ...meta, rounds_detail: [runs[0].row] } },
+        useDisclosure: makeUseDisclosure(true),
+      })),
+      (key, value) => (typeof value === 'function' ? undefined : value),
+    )
+    for (const expected of ['执行者本轮报告', 'minimax-m4', '第 1 轮报告']) {
+      if (!expandedFlat.includes(expected)) {
+        console.error(`FAIL 子模型调用详情缺少: ${expected}`)
+        process.exitCode = 1
+      }
+    }
+  }
+}
+
+// ---- 全部子模型：subagentCatalog 里非 relay 的子代理也必须列出来 -------------
+{
+  // 造一个 sessions 快照：根会话 s1 下有两个子代理，
+  // 一个是 relay 的第 1 轮，一个是主模型用 subagent 工具派的后端 builder。
+  const sessionsSnapshot = {
+    projectionsBySession: {
+      s1: {
+        values: {
+          subagentCatalog: [
+            { id: 'agent-1', label: 'minimax-m4 · relay 第1轮', mode: 'continuable', name: 'agent-1' },
+            { id: 'backend-builder', label: 'Build FastAPI backend', mode: 'continuable', name: 'backend-builder' },
+          ],
+        },
+      },
+    },
+    byId: {
+      'agent-1': { running: false, title: 'relay worker' },
+      'backend-builder': { running: true, title: '后端构建' },
+    },
+  }
+  const useSessions = (selector) => selector(sessionsSnapshot)
+  hookCursor = 0
+  hookState.length = 0
+  const treeAll = expand(WorkflowView({
+    useChat: fakeUseChat(makeChatSnapshot({ 'tool-1': relayCallNode })),
+    useSessions,
+    sessionId: 's1',
+  }))
+  const flatAll = JSON.stringify(treeAll, (key, value) => (typeof value === 'function' ? undefined : value))
+  for (const expected of [
+    'minimax-m4',              // relay 轮次对上了子代理
+    'Build FastAPI backend',   // 非 relay 的子代理也在列表里
+    '个子模型',
+  ]) {
+    if (!flatAll.includes(expected)) {
+      console.error(`FAIL 全部子模型列表缺少: ${expected}`)
+      process.exitCode = 1
+    }
+  }
+  // 运行中的子代理要有标记
+  if (!flatAll.includes('运行中')) {
+    console.error('FAIL 运行中的子代理没有标出来')
+    process.exitCode = 1
+  }
+}
+
+// ---- 后台维护类子代理（Idle review）默认不显示，但可切换出来 -----------------
+{
+  const noisySessions = {
+    projectionsBySession: {
+      s1: {
+        values: {
+          subagentCatalog: [
+            { id: 'agent-1', label: 'minimax-m4 · relay 第1轮', mode: 'continuable' },
+            { id: 'idle-1', label: 'Idle review', mode: 'continuable' },
+            { id: 'idle-2', label: 'Idle review', mode: 'continuable' },
+            { id: 'idle-3', label: 'Idle review', mode: 'continuable' },
+          ],
+        },
+      },
+    },
+    byId: { 'agent-1': { running: false }, 'idle-1': { running: false }, 'idle-2': { running: false }, 'idle-3': { running: false } },
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const treeNoisy = expand(WorkflowView({
+    useChat: fakeUseChat(makeChatSnapshot({ 'tool-1': relayCallNode })),
+    useSessions: (selector) => selector(noisySessions),
+    sessionId: 's1',
+  }))
+  const flatNoisy = JSON.stringify(treeNoisy, (key, value) => (typeof value === 'function' ? undefined : value))
+  if (flatNoisy.includes('Idle review')) {
+    console.error('FAIL Idle review 默认不应出现在列表里')
+    process.exitCode = 1
+  }
+  if (!flatNoisy.includes('另有 3 条后台任务')) {
+    console.error('FAIL 应该提示有多少条后台任务被折叠')
+    process.exitCode = 1
+  }
+  if (!flatNoisy.includes('minimax-m4')) {
+    console.error('FAIL 正常的 relay 子代理被误过滤了')
+    process.exitCode = 1
+  }
+}
+
+// ---- 同 label 撞名：两次派活都用 GLM-5.3-Flash 第1轮，必须各自匹配上 ---------
+{
+  // 两次 relay 调用，worker 都是 glm-5.3-flash，都只有第 1 轮。
+  const callA = {
+    key: 'tool-a', kind: 'tool-call', anchorSeq: 10,
+    data: {
+      root: {
+        kind: 'tool-result', callId: 'call-a', name: 'relay', isError: false,
+        time: Date.UTC(2026, 11, 7, 8, 0), args: fakeArgs(),
+        meta: {
+          ...meta, rounds: 1, passed: true,
+          worker: 'ql/glm-5.3-flash', reviewer: 'yg/gpt-5.6-sol',
+          rounds_detail: [{
+            round: 1, passed: true, score: 90, summary: '第一次通过', changeCount: 5,
+            issues: [], files: ['a.ts', 'b.ts'], workerRoute: 'ql/glm-5.3-flash', reviewerRoute: 'yg/gpt-5.6-sol', report: '第一次的报告',
+          }],
+        },
+      },
+    },
+  }
+  const callB = {
+    key: 'tool-b', kind: 'tool-call', anchorSeq: 20,
+    data: {
+      root: {
+        kind: 'tool-result', callId: 'call-b', name: 'relay', isError: false,
+        time: Date.UTC(2026, 11, 7, 9, 0), args: fakeArgs(),
+        meta: {
+          ...meta, rounds: 1, passed: true,
+          worker: 'ql/glm-5.3-flash', reviewer: 'yg/gpt-5.6-sol',
+          rounds_detail: [{
+            round: 1, passed: true, score: 95, summary: '第二次通过', changeCount: 7,
+            issues: [], files: ['c.ts'], workerRoute: 'ql/glm-5.3-flash', reviewerRoute: 'yg/gpt-5.6-sol', report: '第二次的报告',
+          }],
+        },
+      },
+    },
+  }
+  const label = 'glm-5.3-flash · relay 第1轮'
+  const sessions = {
+    projectionsBySession: {
+      s1: {
+        values: {
+          subagentCatalog: [
+            { id: 'sub-a', label, mode: 'continuable' },
+            { id: 'sub-b', label, mode: 'continuable' },
+          ],
+        },
+      },
+    },
+    byId: { 'sub-a': { running: false }, 'sub-b': { running: false } },
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const tree = expand(WorkflowView({
+    useChat: fakeUseChat(makeChatSnapshot({ 'tool-a': callA, 'tool-b': callB })),
+    useSessions: (selector) => selector(sessions),
+    sessionId: 's1',
+  }))
+  const flat = JSON.stringify(tree, (key, value) => (typeof value === 'function' ? undefined : value))
+  // 两条都要匹配上各自的轮次数据，不能因为 label 相同就丢掉第二条
+  if (!flat.includes('5 个文件') || !flat.includes('7 个文件')) {
+    console.error('FAIL 同 label 撞名时第二条没匹配上（应分别显示 5 个文件与 7 个文件）')
+    process.exitCode = 1
+  }
+  if (flat.includes('无审核记录')) {
+    console.error('FAIL 同 label 撞名时不该出现「无审核记录」')
+    process.exitCode = 1
+  }
+}
+
+// ---- 会话隔离：绝不能显示其它会话的子模型调用 -------------------------------
+{
+  // s1 是当前会话，s2 是另一个会话。
+  const isolated = {
+    projectionsBySession: {
+      s1: {
+        values: {
+          subagentCatalog: [
+            { id: 'mine-1', label: 'minimax-m4 · relay 第1轮', mode: 'continuable' },
+          ],
+        },
+      },
+      s2: {
+        values: {
+          subagentCatalog: [
+            { id: 'foreign-1', label: 'Build FastAPI backend', mode: 'continuable' },
+            { id: 'foreign-2', label: 'review-asset2', mode: 'continuable' },
+          ],
+        },
+      },
+    },
+    byId: {
+      'mine-1': { running: false },
+      'foreign-1': { running: false },
+      'foreign-2': { running: false },
+    },
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const treeIso = expand(WorkflowView({
+    useChat: fakeUseChat(makeChatSnapshot({ 'tool-1': relayCallNode })),
+    useSessions: (selector) => selector(isolated),
+    sessionId: 's1',
+  }))
+  const flatIso = JSON.stringify(treeIso, (key, value) => (typeof value === 'function' ? undefined : value))
+  if (flatIso.includes('Build FastAPI backend') || flatIso.includes('review-asset2')) {
+    console.error('FAIL 会话隔离失效：显示了其它会话（s2）的子模型调用')
+    process.exitCode = 1
+  }
+  if (!flatIso.includes('minimax-m4')) {
+    console.error('FAIL 会话隔离过度：当前会话（s1）自己的子模型调用没显示')
     process.exitCode = 1
   }
 }

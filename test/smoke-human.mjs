@@ -170,7 +170,9 @@ function fixture(options) {
   const st = fixture({ answers: [() => answer('relay-dispatch', '开始执行')] })
   const proxyCtx = new Proxy(st.ctx, {
     get(target, prop, receiver) {
+      // 任何未在 inject 里声明的服务，属性访问都会抛（Cordis 的代理行为）。
       if (prop === 'userQuestions') throw new Error('cannot get property "userQuestions" without inject')
+      if (prop === 'workingDirectory') throw new Error('cannot get property "workingDirectory" without inject')
       if (prop === 'get') return (key) => target.get(key)
       return Reflect.get(target, prop, receiver)
     },

@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+「工作流」标签页改成子模型调用总览，并修掉几个真实缺陷。
+
+### 新增
+
+- 工作流页第一级列出本会话**全部子模型调用**（数据来自 `subagentCatalog` 投影），
+  每行显示模型名、第几轮、通过/驳回、分数、任务摘要、改动文件数、时间。
+  点开任意一条，看这一轮的完整情况：执行/审核路由、任务全文、审核结论、
+  **执行者本轮报告全文**、驳回问题、改动文件。
+- `history` 每轮新增 `worker_route` / `reviewer_route` / `worker_report`，
+  同步进 output schema 与 `presentationMeta` 投影（客户端字段名 `workerRoute` /
+  `reviewerRoute` / `report`）。
+- 后台维护类子代理（如 Mnemon 的 `Idle review`）默认折叠，右上角显示「另有 N 条后台任务」
+  可展开查看。
+
+### 修复
+
+- **会话隔离**：工作流页此前遍历 `projectionsBySession` 的全部 key，
+  会把**其它会话**派出去的子代理也显示出来；现在只读当前会话的 catalog。
+- **hooks 规则**：`useOpenState` 里内置 `useState` 原本在条件分支之后，
+  注入的 hook 可用时提前返回，同一组件实例的 hook 数量会变；改为无条件先调 `useState`。
+- **折叠状态兜底**：注入的 `useDisclosure` 自身抛错时，原本会让整个 slot entry 崩掉；现在包 try/catch 回落内置状态。
+- **Cordis 服务访问**：`resolveCwd` 里的 `ctx.workingDirectory` 属性访问在真实代理上下文会抛
+  `cannot get property "workingDirectory" without inject`；改为只走 `ctx.get()` 并兜底。
+- **同 label 撞名**：两次派活用同一模型同一轮号时，单值索引会让后续子代理全部匹配失败、
+  显示成「无改动」；改为按 label 建队列顺序消费。
+- 没有该轮数据时不再谎称「无改动」，改为留空并标「无审核记录」。
+
+### 测试
+
+- 新增 `test/smoke-meta.mjs`：真实跑一次 relay，验证每轮报告与两条路由确实进了投影。
+- `test/smoke-client.mjs` 补：会话隔离（含反向验证，确认测试能抓住旧 bug）、
+  全部子模型列表、同 label 撞名、后台任务折叠、hooks 兜底三种形态、轮次详情渲染。
+
 ## 0.2.0 — 2026-12-04
 
 把人机节点搬进审核环：派发前的确认清单、连续驳回后的升级拍板。

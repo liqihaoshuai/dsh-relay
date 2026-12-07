@@ -100,14 +100,23 @@ window.__ModuleLoader__.load({
     /**
      * 平台通过 props 注入的 useDisclosure。
      * 万一某个版本没注入，退化成组件内部 useState，避免整张卡片抛错让 slot entry 崩掉。
+     *
+     * 注意：内置 useState 必须**无条件**调用。若按「注入可用就提前 return」来写，
+     * 同一个组件实例在 props.useDisclosure 出现或消失时会改变 hook 数量，
+     * React 会抛 "Rendered more/fewer hooks than expected"。
      */
     function useOpenState(props) {
+      const [expanded, setExpanded] = React.useState(false)
       const injected = props && props.useDisclosure
       if (typeof injected === 'function') {
-        const state = injected()
-        if (state && typeof state.toggle === 'function') return state
+        try {
+          const state = injected()
+          if (state && typeof state.toggle === 'function') return state
+        } catch {
+          // 注入的 hook 自己崩了（版本不匹配等）：走下面的内置兜底，
+          // 不要让一个折叠状态把整个 slot entry 拖垮。
+        }
       }
-      const [expanded, setExpanded] = React.useState(false)
       return {
         expanded,
         setExpanded,
@@ -265,7 +274,10 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** 一轮的时间线节点。 */
+    /**
+     * 一轮的卡片：默认一行摘要，点开看这一轮的实际工作情况。
+     * 展开后依次是：结论、执行者当轮用的模型、执行者报告全文、驳回问题、改动文件。
+     */
     function RoundRow(props) {
       const row = props.row || {}
       const passed = row.passed === true
@@ -273,8 +285,11 @@ window.__ModuleLoader__.load({
       const changes = num(row.changeCount) || 0
       const issues = Array.isArray(row.issues) ? row.issues : []
       const files = Array.isArray(row.files) ? row.files : []
+      const workerRoute = str(row.workerRoute)
+      const reviewerRoute = str(row.reviewerRoute)
+      const report = str(row.report)
       const { expanded, toggle } = useOpenState(props)
-      const expandable = issues.length > 0 || files.length > 0
+      const expandable = issues.length > 0 || files.length > 0 || report.length > 0
 
       const head = h(
         'button',
@@ -287,7 +302,7 @@ window.__ModuleLoader__.load({
             alignItems: 'baseline',
             gap: 8,
             width: '100%',
-            padding: '5px 0',
+            padding: '6px 0',
             border: 0,
             background: 'transparent',
             color: 'inherit',
@@ -311,6 +326,11 @@ window.__ModuleLoader__.load({
         score !== undefined
           ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO } }, `${score} 分`)
           : null,
+        workerRoute.length > 0
+          ? h('span', {
+            style: { flex: '0 1 auto', color: C.muted, fontFamily: MONO, fontSize: 11, whiteSpace: 'nowrap' },
+          }, workerRoute)
+          : null,
         h(
           'span',
           { style: { flex: '1 1 auto', color: C.muted, textAlign: 'right', fontFamily: MONO, fontSize: 11 } },
@@ -322,9 +342,47 @@ window.__ModuleLoader__.load({
       const body = expandable && expanded
         ? h(
           'div',
-          { style: { padding: '2px 0 8px 14px' } },
+          { style: { padding: '2px 0 10px 14px', display: 'flex', flexDirection: 'column', gap: 6 } },
           str(row.summary)
-            ? h('div', { style: { color: C.muted, marginBottom: 6, lineHeight: 1.55 } }, str(row.summary))
+            ? h('div', { style: { color: C.muted, lineHeight: 1.55 } }, str(row.summary))
+            : null,
+          workerRoute.length > 0 || reviewerRoute.length > 0
+            ? h(
+              'div',
+              { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
+              workerRoute.length > 0
+                ? h(Badge, { color: C.idle, borderColor: C.border }, `执行 ${workerRoute}`)
+                : null,
+              reviewerRoute.length > 0
+                ? h(Badge, { color: C.warn, borderColor: C.border }, `审核 ${reviewerRoute}`)
+                : null,
+            )
+            : null,
+          report.length > 0
+            ? h(
+              'div',
+              null,
+              h('div', { style: { color: C.muted, fontSize: 11, marginBottom: 3 } }, '执行者本轮报告'),
+              h(
+                'div',
+                {
+                  style: {
+                    color: C.text,
+                    lineHeight: 1.6,
+                    whiteSpace: 'pre-wrap',
+                    background: C.bgSoft,
+                    border: `1px solid ${C.borderSoft}`,
+                    borderRadius: 6,
+                    padding: '6px 8px',
+                    maxHeight: 320,
+                    overflow: 'auto',
+                    fontFamily: MONO,
+                    fontSize: 11.5,
+                  },
+                },
+                report,
+              ),
+            )
             : null,
           issues.length > 0
             ? h(
@@ -364,7 +422,7 @@ window.__ModuleLoader__.load({
           files.length > 0
             ? h(
               'div',
-              { style: { marginTop: 6, color: C.muted, fontFamily: MONO, fontSize: 11, lineHeight: 1.7 } },
+              { style: { color: C.muted, fontFamily: MONO, fontSize: 11, lineHeight: 1.7 } },
               files.slice(0, 12).join('  ·  '),
               files.length > 12 ? `  …共 ${files.length} 个` : '',
             )
@@ -591,6 +649,11 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
+    /** 没有注入 useSessions 时的空选择器。 */
+    function noSessions() {
+      return undefined
+    }
+
     /**
      * 从 Chat snapshot 里挑出本会话所有 relay 调用，按出现顺序返回。
      * useChat 是平台注入的选择器 hook；返回 order（稳定引用）与 nodes（稳定对象），
@@ -616,61 +679,215 @@ window.__ModuleLoader__.load({
       return calls
     }
 
-    /** 一次 relay 调用在工作流里的一行。 */
-    function WorkflowCall(props) {
-      const root = props.root
-      const index = props.index
+    /**
+     * 这些子代理是插件自己的后台维护任务，不是用户派出去干活的，默认不显示。
+     * 例如 dsh-mnemon 的自动记忆审查（label 固定为 "Idle review"、标题 "Mnemon · Idle review"），
+     * 一次空闲就能刷出十几条，把真正的工作记录淹掉。
+     */
+    const NOISE_LABELS = ['idle review', 'mnemon · idle review', 'background review', 'auto review']
+
+    /** 判断一条子代理记录是不是后台维护类噪音。 */
+    function isNoiseRun(run) {
+      const label = str(run.label).trim().toLowerCase()
+      const model = str(run.modelName).trim().toLowerCase()
+      // 只认明确的后台维护名字，避免误伤正常子代理。
+      return NOISE_LABELS.indexOf(label) >= 0 || NOISE_LABELS.indexOf(model) >= 0
+    }
+
+    /**
+     * 全部子模型调用记录。
+     *
+     * 数据以 `subagentCatalog` 投影为准 —— 那里有本会话派出去的**每一个**子代理
+     * （relay 的 worker、主模型用 subagent 工具派的、其它插件派的都在里面），
+     * 所以这里能看到「全部」，而不只是 relay 的轮次。
+     *
+     * relay 的每一轮再用 label（`<model> · relay 第N轮`）对回去，挂上该轮的
+     * 审核结论、报告、改动文件；对不上的子代理只显示它自己的基本信息和任务。
+     */
+    function collectSubagentRuns(props, calls) {
+      // 会话隔离：只读当前会话的 catalog。`projectionsBySession` 里装着**所有**会话，
+      // 遍历它的 key 会把别的会话派出去的子代理也拉进来。
+      const sessionId = props !== null && props !== undefined && typeof props.sessionId === 'string'
+        ? props.sessionId
+        : ''
+      const useSessions = props && typeof props.useSessions === 'function' ? props.useSessions : noSessions
+      const projections = useSessions((state) => state && state.projectionsBySession)
+      const summaries = useSessions((state) => state && state.byId)
+
+      // 先把 relay 的每一轮摊平，按 label 建**队列**。
+      // 必须用队列而不是单值索引：同一个模型可能在两次派活里都叫「relay 第1轮」，
+      // 单值索引会让第二次之后的子代理全部匹配失败，看起来像「无改动」。
+      const relayByLabel = Object.create(null)
+      const relayRuns = []
+      for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+        const call = calls[callIndex]
+        const meta = readMeta(call.root)
+        const rows = meta !== undefined && Array.isArray(meta.rounds_detail) ? meta.rounds_detail : []
+        const task = argText(call.root && call.root.args, 'task')
+        const time = clock(call.root && call.root.time)
+        const parentWorker = meta === undefined ? '' : str(meta.worker)
+        const parentReviewer = meta === undefined ? '' : str(meta.reviewer)
+        const stillRunning = !(call.root && 'kind' in call.root && call.root.kind === 'tool-result')
+        const failed = call.root !== undefined && call.root !== null && call.root.isError === true
+
+        if (rows.length === 0) {
+          relayRuns.push({
+            key: `${call.key}-pending`,
+            callKey: call.key,
+            callIndex,
+            round: 0,
+            task,
+            time,
+            root: call.root,
+            row: undefined,
+            label: '',
+            sessionId: '',
+            workerRoute: parentWorker,
+            reviewerRoute: parentReviewer,
+            running: stillRunning,
+            failed,
+          })
+          continue
+        }
+
+        for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+          const row = rows[rowIndex]
+          const round = num(row && row.round) ?? rowIndex + 1
+          // 新记录有 workerRoute；旧记录没有，退回整次派活的 worker 路由。
+          const route = str(row && row.workerRoute) || parentWorker
+          const reviewerRoute = str(row && row.reviewerRoute) || parentReviewer
+          const model = route.length > 0 ? route.split('/').pop() : ''
+          const guessLabel = model.length > 0 ? `${model} · relay 第${round}轮` : ''
+          if (guessLabel.length > 0) {
+            if (relayByLabel[guessLabel] === undefined) relayByLabel[guessLabel] = []
+            relayByLabel[guessLabel].push(relayRuns.length)
+          }
+          relayRuns.push({
+            key: `${call.key}-r${round}`,
+            callKey: call.key,
+            callIndex,
+            round,
+            task,
+            time,
+            root: call.root,
+            row,
+            label: guessLabel,
+            sessionId: '',
+            workerRoute: route,
+            reviewerRoute,
+            running: false,
+            failed: false,
+          })
+        }
+      }
+
+      // 再按当前会话的 subagentCatalog 展开子代理；能对上 relay 轮次的合并成一条。
+      const runs = []
+      const usedRelay = Object.create(null)
+      const seenEntries = Object.create(null)
+      const own = sessionId.length > 0 && projections !== undefined && projections !== null
+        ? projections[sessionId]
+        : undefined
+      const entries = own === undefined || own === null || own.values === undefined || own.values === null
+        ? undefined
+        : own.values.subagentCatalog
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string') continue
+          if (seenEntries[entry.id] === true) continue
+          seenEntries[entry.id] = true
+          const label = typeof entry.label === 'string' ? entry.label : ''
+          const summary = summaries === undefined || summaries === null ? undefined : summaries[entry.id]
+          // 队列消费：同 label 的第 1 个条目对第 1 条 relay 轮次，第 2 个对第 2 条。
+          let matchedIndex
+          const queue = label.length > 0 ? relayByLabel[label] : undefined
+          if (Array.isArray(queue)) {
+            while (queue.length > 0 && usedRelay[queue[0]] === true) queue.shift()
+            if (queue.length > 0) matchedIndex = queue.shift()
+          }
+          const matched = matchedIndex === undefined ? undefined : relayRuns[matchedIndex]
+          if (matchedIndex !== undefined) usedRelay[matchedIndex] = true
+          runs.push({
+            key: `sub-${entry.id}`,
+            callKey: matched === undefined ? '' : matched.callKey,
+            callIndex: matched === undefined ? 0 : matched.callIndex,
+            round: matched === undefined ? 0 : matched.round,
+            task: matched === undefined ? (label || entry.name || entry.id) : matched.task,
+            time: matched === undefined ? '' : matched.time,
+            root: matched === undefined ? undefined : matched.root,
+            row: matched === undefined ? undefined : matched.row,
+            label,
+            sessionId: entry.id,
+            workerRoute: matched === undefined ? '' : matched.workerRoute,
+            reviewerRoute: matched === undefined ? '' : matched.reviewerRoute,
+            modelName: label.length > 0 ? label : (typeof entry.name === 'string' ? entry.name : entry.id),
+            running: summary !== undefined && summary !== null && summary.running === true,
+            failed: matched === undefined ? false : matched.failed,
+            entry,
+          })
+        }
+      }
+
+      // 对不上任何子代理的 relay 轮次（例如子代理会话已清理）仍然列出来，不丢数据。
+      for (let index = 0; index < relayRuns.length; index += 1) {
+        if (usedRelay[index] === true) continue
+        const run = relayRuns[index]
+        runs.push({
+          ...run,
+          modelName: run.workerRoute.length > 0 ? run.workerRoute.split('/').pop() : 'worker',
+        })
+      }
+
+      return runs
+    }
+
+    /**
+     * 一条子模型调用记录。
+     *
+     * 第一级只给一行：第几轮、用的哪个模型、通过还是驳回、改了几个文件。
+     * 点开是这一轮的全部情况：任务、执行者报告全文、审核结论、驳回问题、改动文件。
+     */
+    function SubagentRun(props) {
+      const run = props.run
+      const row = run.row || {}
+      const hasRow = run.row !== undefined
+      const passed = hasRow && row.passed === true
+      const score = hasRow ? num(row.score) : undefined
+      const changes = hasRow ? (num(row.changeCount) || 0) : 0
+      const issues = hasRow && Array.isArray(row.issues) ? row.issues : []
+      const files = hasRow && Array.isArray(row.files) ? row.files : []
+      // 路由优先用这一轮的，旧记录没有就退回整次派活的。
+      const workerRoute = hasRow ? (str(row.workerRoute) || str(run.workerRoute)) : str(run.workerRoute)
+      const reviewerRoute = hasRow ? (str(row.reviewerRoute) || str(run.reviewerRoute)) : str(run.reviewerRoute)
+      const report = hasRow ? str(row.report) : ''
+      const summary = hasRow ? str(row.summary) : ''
       const open = props.open
       const onToggle = props.onToggle
-      const meta = readMeta(root)
-      const running = !(root && 'kind' in root && root.kind === 'tool-result')
-      const failed = root !== undefined && root !== null && root.isError === true
-      const stopped = meta === undefined ? '' : str(meta.stopped)
-      const passed = meta !== undefined && meta.passed === true
-      const rounds = meta === undefined ? 0 : (num(meta.rounds) || 0)
-      const worker = meta === undefined ? '' : str(meta.worker)
-      const reviewer = meta === undefined ? '' : str(meta.reviewer)
-      const rows = meta !== undefined && Array.isArray(meta.rounds_detail) ? meta.rounds_detail : []
-      const task = argText(root && root.args, 'task')
-      const color = failed ? C.bad : running ? C.idle : meta === undefined ? C.muted : passed ? C.ok : C.bad
-      const title = running
-        ? '派活并审核中'
-        : failed
-          ? '执行失败'
-          : meta === undefined
-            ? '已完成'
-            : `${rounds} 轮${passed ? '通过' : '未通过'}`
-      const time = clock(root && root.time)
+
+      const color = run.failed ? C.bad : run.running ? C.idle : !hasRow ? C.muted : passed ? C.ok : C.bad
+      const stateText = run.failed
+        ? '执行失败'
+        : run.running
+          ? '运行中'
+          : !hasRow
+            ? '无审核记录'
+            : passed
+              ? '通过'
+              : '驳回'
+      const modelName = workerRoute.length > 0 ? workerRoute.split('/').pop() : str(run.modelName, 'worker')
+      const time = str(run.time)
 
       return h(
         'div',
-        { style: { position: 'relative', paddingLeft: 20, paddingBottom: 14 } },
-        // 竖线
-        h('div', {
-          'aria-hidden': true,
+        {
           style: {
-            position: 'absolute',
-            left: 5,
-            top: 14,
-            bottom: 0,
-            width: 1,
-            background: C.borderSoft,
+            border: `1px solid ${C.borderSoft}`,
+            borderRadius: 8,
+            marginBottom: 8,
+            background: C.bg,
+            overflow: 'hidden',
           },
-        }),
-        // 节点圆点
-        h('div', {
-          'aria-hidden': true,
-          style: {
-            position: 'absolute',
-            left: 0,
-            top: 5,
-            width: 11,
-            height: 11,
-            borderRadius: 6,
-            border: `2px solid ${color}`,
-            background: running ? 'transparent' : color,
-          },
-        }),
+        },
         h(
           'button',
           {
@@ -682,7 +899,7 @@ window.__ModuleLoader__.load({
               alignItems: 'center',
               gap: 8,
               width: '100%',
-              padding: '2px 0',
+              padding: '9px 12px',
               border: 0,
               background: 'transparent',
               color: C.text,
@@ -692,8 +909,26 @@ window.__ModuleLoader__.load({
               cursor: 'pointer',
             },
           },
-          h('span', { style: { fontWeight: 600, whiteSpace: 'nowrap' } }, `#${index + 1}`),
-          h('span', { style: { color, fontWeight: 600, whiteSpace: 'nowrap' } }, title),
+          h('span', {
+            'aria-hidden': true,
+            style: {
+              flex: '0 0 auto',
+              width: 9,
+              height: 9,
+              borderRadius: 5,
+              border: `2px solid ${color}`,
+              background: run.running ? 'transparent' : color,
+            },
+          }),
+          h('span', { style: { flex: '0 0 auto', fontWeight: 600, whiteSpace: 'nowrap', fontFamily: MONO } }, modelName),
+          run.round > 0
+            ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11, whiteSpace: 'nowrap' } },
+              `第 ${run.round} 轮`)
+            : null,
+          h('span', { style: { flex: '0 0 auto', color, fontWeight: 600, whiteSpace: 'nowrap' } }, stateText),
+          score !== undefined
+            ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11 } }, `${score} 分`)
+            : null,
           h('span', {
             style: {
               flex: '1 1 auto',
@@ -702,82 +937,155 @@ window.__ModuleLoader__.load({
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
             },
-          }, oneLine(task, 80)),
-          worker.length > 0 || reviewer.length > 0
-            ? h('span', {
-              style: { color: C.muted, fontFamily: MONO, fontSize: 11, whiteSpace: 'nowrap' },
-            }, `${worker || '?'} → ${reviewer || '?'}`)
-            : null,
+          }, oneLine(str(run.task), 80)),
+          h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11, whiteSpace: 'nowrap' } },
+            // 没有该轮数据时不能写「无改动」——那是把「不知道」说成了「没改」。
+            !hasRow ? '' : changes > 0 ? `${changes} 个文件` : '无文件改动'),
           time.length > 0
-            ? h('span', { style: { color: C.muted, fontFamily: MONO, fontSize: 11 } }, time)
+            ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11 } }, time)
             : null,
+          h(Chevron, { open }),
         ),
         open
           ? h(
             'div',
-            { style: { marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 } },
-            worker.length > 0 || reviewer.length > 0
+            {
+              style: {
+                padding: '8px 12px 12px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                borderTop: `1px solid ${C.borderSoft}`,
+              },
+            },
+            workerRoute.length > 0 || reviewerRoute.length > 0
               ? h(
                 'div',
                 { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
-                h(Badge, { color: C.idle, borderColor: C.border }, `执行 ${worker || '继承父级'}`),
-                h(Badge, { color: C.warn, borderColor: C.border }, `审核 ${reviewer || '继承父级'}`),
-                stopped.length > 0 && !running
-                  ? h(Badge, { color, borderColor: color }, STOP_LABEL[stopped] || stopped)
+                workerRoute.length > 0
+                  ? h(Badge, { color: C.idle, borderColor: C.border }, `执行 ${workerRoute}`)
+                  : null,
+                reviewerRoute.length > 0
+                  ? h(Badge, { color: C.warn, borderColor: C.border }, `审核 ${reviewerRoute}`)
                   : null,
               )
               : null,
-            task.length > 0
+            str(run.task).length > 0
               ? h(
                 'div',
-                {
-                  style: {
-                    color: C.muted,
-                    lineHeight: 1.6,
-                    whiteSpace: 'pre-wrap',
-                    background: C.bgSoft,
-                    border: `1px solid ${C.borderSoft}`,
-                    borderRadius: 6,
-                    padding: '6px 8px',
-                    maxHeight: 120,
-                    overflow: 'auto',
+                null,
+                h('div', { style: { color: C.muted, fontSize: 11, marginBottom: 3 } }, '派给这个子模型的任务'),
+                h(
+                  'div',
+                  {
+                    style: {
+                      color: C.text,
+                      lineHeight: 1.6,
+                      whiteSpace: 'pre-wrap',
+                      background: C.bgSoft,
+                      border: `1px solid ${C.borderSoft}`,
+                      borderRadius: 6,
+                      padding: '6px 8px',
+                      maxHeight: 140,
+                      overflow: 'auto',
+                    },
                   },
-                },
-                task,
+                  str(run.task),
+                ),
               )
               : null,
-            h(HumanBlock, {
-              human: meta !== undefined && meta.human !== null && typeof meta.human === 'object' ? meta.human : undefined,
-            }),
-            rows.length > 0
+            summary.length > 0
               ? h(
                 'div',
-                {},
-                rows.map((row, rowIndex) => h(RoundRow, {
-                  key: `${root.callId || 'call'}-round-${rowIndex}`,
-                  row,
-                  index: rowIndex,
-                })),
+                { style: { color: C.muted, lineHeight: 1.55 } },
+                '审核结论：',
+                h('span', { style: { color: C.text } }, summary),
               )
               : null,
-            running
-              ? h('div', { style: { color: C.muted, fontSize: 11.5 } }, '执行者还在跑，审核结果尚未产生。')
+            report.length > 0
+              ? h(
+                'div',
+                null,
+                h('div', { style: { color: C.muted, fontSize: 11, marginBottom: 3 } }, '执行者本轮报告'),
+                h(
+                  'div',
+                  {
+                    style: {
+                      color: C.text,
+                      lineHeight: 1.6,
+                      whiteSpace: 'pre-wrap',
+                      background: C.bgSoft,
+                      border: `1px solid ${C.borderSoft}`,
+                      borderRadius: 6,
+                      padding: '6px 8px',
+                      maxHeight: 360,
+                      overflow: 'auto',
+                      fontFamily: MONO,
+                      fontSize: 11.5,
+                    },
+                  },
+                  report,
+                ),
+              )
+              : null,
+            issues.length > 0
+              ? h(
+                'ul',
+                { style: { margin: 0, padding: 0, listStyle: 'none' } },
+                issues.map((issue, issueIndex) => h(
+                  'li',
+                  {
+                    key: `issue-${issueIndex}`,
+                    style: { display: 'flex', gap: 6, alignItems: 'baseline', padding: '2px 0', lineHeight: 1.55 },
+                  },
+                  h(
+                    Badge,
+                    {
+                      color: str(issue.severity) === 'blocker' ? C.bad : C.warn,
+                      borderColor: str(issue.severity) === 'blocker' ? C.bad : C.warn,
+                    },
+                    SEVERITY_LABEL[str(issue.severity)] || str(issue.severity, '问题'),
+                  ),
+                  h(
+                    'span',
+                    { style: { color: C.text } },
+                    str(issue.problem),
+                    str(issue.hint) ? h('span', { style: { color: C.muted } }, `　→ ${str(issue.hint)}`) : null,
+                  ),
+                )),
+              )
+              : null,
+            files.length > 0
+              ? h(
+                'div',
+                { style: { color: C.muted, fontFamily: MONO, fontSize: 11, lineHeight: 1.7 } },
+                files.slice(0, 12).join('  ·  '),
+                files.length > 12 ? `  …共 ${files.length} 个` : '',
+              )
+              : null,
+            run.running
+              ? h('div', { style: { color: C.muted, fontSize: 11.5 } }, '这个子模型还在跑。')
               : null,
           )
           : null,
       )
     }
 
-    /** 「工作流」标签页本体。 */
+    /** 「工作流」标签页本体：第一级是全部子模型调用，点开看这一轮的完整情况。 */
     function WorkflowView(props) {
       const calls = collectRelayCalls(props)
+      const runs = collectSubagentRuns(props, calls)
       const openMap = React.useState(() => ({}))
       const openState = openMap[0]
       const setOpenState = openMap[1]
-      const toggleIndex = (index) => {
+      // 后台维护类子代理默认不显示，这里记是否临时展开它们。
+      const noiseState = React.useState(false)
+      const showNoise = noiseState[0] === true
+      const setShowNoise = noiseState[1]
+      const toggleKey = (key) => {
         setOpenState((previous) => {
           const next = Object.assign({}, previous)
-          next[index] = previous[index] === true ? false : true
+          next[key] = previous[key] === true ? false : true
           return next
         })
       }
@@ -787,41 +1095,74 @@ window.__ModuleLoader__.load({
         return meta !== undefined && meta.passed === true
       }).length
 
+      // 后台维护类子代理默认折叠掉，避免把真正的工作记录淹掉。
+      const noiseCount = runs.filter((run) => isNoiseRun(run)).length
+      const visible = showNoise ? runs : runs.filter((run) => !isNoiseRun(run))
+      const running = visible.filter((run) => run.running).length
+
       const header = h(
         'div',
         {
           style: {
             display: 'flex',
             alignItems: 'baseline',
-            gap: 8,
+            gap: 10,
+            flexWrap: 'wrap',
             marginBottom: 12,
             paddingBottom: 8,
             borderBottom: `1px solid ${C.borderSoft}`,
           },
         },
-        h('span', { style: { fontSize: 13.5, fontWeight: 600, color: C.text } }, '工作流'),
-        h('span', { style: { color: C.muted, fontSize: 11.5 } },
-          calls.length === 0
-            ? '本会话还没有 relay 调用'
-            : `共 ${calls.length} 次派活 · ${approved} 次通过`),
+        h('span', { style: { fontSize: 13.5, fontWeight: 600, color: C.text } }, '子模型调用'),
+        visible.length === 0
+          ? h('span', { style: { color: C.muted, fontSize: 11.5 } }, '本会话还没有子模型调用')
+          : h('span', { style: { color: C.muted, fontSize: 11.5 } },
+            `${visible.length} 个子模型 · ${calls.length} 次 relay 派活 · ${approved} 次通过`),
+        running > 0
+          ? h(Badge, { color: C.idle, borderColor: C.border }, `${running} 个运行中`)
+          : null,
+        noiseCount > 0
+          ? h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => setShowNoise((previous) => previous !== true),
+              style: {
+                border: 0,
+                background: 'transparent',
+                color: C.muted,
+                font: 'inherit',
+                fontSize: 11,
+                cursor: 'pointer',
+                textDecoration: 'underline',
+                padding: 0,
+              },
+            },
+            showNoise ? `隐藏 ${noiseCount} 条后台任务` : `另有 ${noiseCount} 条后台任务`,
+          )
+          : null,
+        visible.length > 0
+          ? h('span', { style: { flex: '1 1 auto', color: C.muted, fontSize: 11, textAlign: 'right' } },
+            '点击任意一条展开这一轮的全部情况')
+          : null,
       )
 
-      const body = calls.length === 0
+      const body = visible.length === 0
         ? h(
           'div',
           { style: { color: C.muted, lineHeight: 1.7, fontSize: 12 } },
-          h('div', null, '这里显示主模型通过 relay 派活给子模型、以及独立审核方逐轮判定是否通过的完整链路。'),
-          h('div', { style: { marginTop: 6 } }, '让主模型调用 relay 工具后，流程会出现在这里。'),
+          h('div', null, '这里汇总主模型派给每个子模型的全部调用：谁跑的、第几轮、交回了什么、审核结果如何。'),
+          h('div', { style: { marginTop: 6 } }, '让主模型调用 relay 工具后，每一轮子模型调用都会出现在这里。'),
         )
         : h(
           'div',
           {},
-          calls.map((call, index) => h(WorkflowCall, {
-            key: call.key,
-            root: call.root,
+          visible.map((run, index) => h(SubagentRun, {
+            key: run.key,
+            run,
             index,
-            open: openState[index] === true,
-            onToggle: () => toggleIndex(index),
+            open: openState[run.key] === true,
+            onToggle: () => toggleKey(run.key),
           })),
         )
 

@@ -390,7 +390,14 @@ function childDepthCap(parent) {
  * @returns {string} 工作目录，可能为空串。
  */
 function resolveCwd(ctx, parent) {
-  const service = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory
+  // 只走 ctx.get()：Cordis 的 ctx 是代理，读未 inject 的属性会抛
+  // `cannot get property "workingDirectory" without inject`。
+  let service
+  try {
+    if (typeof ctx?.get === 'function') service = ctx.get('workingDirectory')
+  } catch {
+    // 服务不可用：退回下面的兜底。
+  }
   const session = parent?.session
   if (service !== undefined && session !== undefined && typeof service.get === 'function') {
     try {
@@ -953,6 +960,9 @@ export function apply(ctx, rawConfig) {
             added_files: { type: 'array', items: { type: 'string' } },
             removed_files: { type: 'array', items: { type: 'string' } },
             change_count: { type: 'integer' },
+            worker_route: { type: 'string', description: '本轮执行者路由 provider/model。' },
+            reviewer_route: { type: 'string', description: '本轮审核方路由 provider/model。' },
+            worker_report: { type: 'string', description: '本轮执行者交回的完整报告。' },
           },
           required: ['round', 'worker_stop', 'passed', 'summary', 'issues', 'change_count'],
           additionalProperties: false,
@@ -1082,6 +1092,9 @@ export function apply(ctx, rawConfig) {
                 hint: clip(typeof issue?.fix_hint === 'string' ? issue.fix_hint : '', 200),
               })),
               files: files.slice(0, 60),
+              workerRoute: typeof entry?.worker_route === 'string' ? entry.worker_route : '',
+              reviewerRoute: typeof entry?.reviewer_route === 'string' ? entry.reviewer_route : '',
+              report: clip(typeof entry?.worker_report === 'string' ? entry.worker_report : '', 3000),
             }
           }),
         }
@@ -1275,6 +1288,11 @@ export function apply(ctx, rawConfig) {
           added_files: delta.added,
           removed_files: delta.removed,
           change_count: delta.total,
+          // 每轮的实际工作情况：谁跑的、交回了什么。工作流页展开时直接展示这些，
+          // 不用再去会话里翻子代理报告。
+          worker_route: workerRouteLabel,
+          reviewer_route: reviewerRouteLabel,
+          worker_report: clip(worker.text, 4000),
         })
 
         log?.info?.(`relay 第 ${round} 轮：${verdict.passed ? '通过' : '驳回'}，变更 ${delta.total} 个文件`)
