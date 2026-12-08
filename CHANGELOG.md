@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 — 2026-12-08
+
+### 变化
+
+- **包名改为 `dsh-subagent-relay`**，发布到 npm，使插件可被插件市场搜索到
+  （市场索引只收录已发布到 npm 的插件）。仓库名仍是 `dsh-relay`，`url` 与
+  `repository` 字段不变。
+- npm 上的 `dsh-relay` 是他人维护的另一个插件（远程访问，与本站无关），
+  因此改用 `dsh-subagent-relay` 这个名字。
+- 工具名仍是 `relay` / `relay_routes`，`cordis.patch.yml` 的 row id 仍是 `relay`，
+  已有配置无需改动。
+
 ## 0.3.0 — 2026-12-07
 
 「工作流」标签页改成子模型调用总览，并修掉几个真实缺陷。

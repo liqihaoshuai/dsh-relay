@@ -41,13 +41,23 @@ dsh-relay 把这三件事拆给不同角色：
 
 ## 安装
 
-在 DSH profile 目录执行：
+## 安装
+
+推荐从 npm 装（市场可搜索到，且免源码构建）：
+
+```bash
+dsh plugin --profile <你的 profile> add dsh-subagent-relay
+```
+
+也可以从 GitHub 源码装：
 
 ```bash
 pnpm add "git+https://github.com/liqihaoshuai/dsh-relay.git"
 ```
 
-再在 profile 的 `package.json` 里把 `dsh-relay` 加进 `dsh.profile.bundles`，用 `plugin_manager` 启用该 bundle。改 bundle 配置不用重启 DSH，改插件源码需要重启。
+再在 profile 的 `package.json` 里把 `dsh-subagent-relay` 加进 `dsh.profile.bundles`，用 `plugin_manager` 启用该 bundle。改 bundle 配置不用重启 DSH，改插件源码需要重启。
+
+> 包名是 `dsh-subagent-relay`，仓库名仍是 `dsh-relay`；npm 上的 `dsh-relay` 是别人的另一个插件，与本插件无关。
 
 ## 使用
 

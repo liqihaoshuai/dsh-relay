@@ -1,4 +1,4 @@
-# dsh-relay bundle layer: register the relay tool (dispatch → independent review → rework).
+# dsh-subagent-relay bundle layer: register the relay tool (dispatch → independent review → rework).
 # This file is the `dsh.bundle.patch` layer (see package.json#dsh.bundle.patch).
 # Layer semantics: a YAML array of row verbs; `insert` adds plugin rows to the
 # composed config. Later layers override a row by `id` (whole-config replacement),
@@ -7,7 +7,7 @@
     # `id`: stable row identifier; later layers override this row by it.
     - id: relay
       # `name`: the module the loader imports; resolves to this package's entry (package.json#main → index.js).
-      name: dsh-relay
+      name: dsh-subagent-relay
       config:
         # 工具名。改成别的名字可以同时挂多套路由不同的 relay。
         toolName: relay

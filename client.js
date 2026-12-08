@@ -1,5 +1,5 @@
 /**
- * dsh-relay 的浏览器半边：把 relay 工具调用渲染成一张工作流卡片。
+ * dsh-subagent-relay 的浏览器半边：把 relay 工具调用渲染成一张工作流卡片。
  *
  * 挂载点：内置 keyed slot `tool.call.toolview`，key 必须等于工具名（默认 `relay`）。
  * 数据来源：Host 半边 `output.presentationMeta` 写进会话日志的 `meta`，
@@ -12,7 +12,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-relay',
+  id: 'dsh-subagent-relay',
   factory(require) {
     const React = require('react')
     const h = React.createElement
