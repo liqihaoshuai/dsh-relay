@@ -651,6 +651,114 @@ for (const [stopped, text] of Object.entries(STOP_TEXT)) {
   }
 }
 
+// ---- 发给子代理的消息内容必须可见（send_message 的正文） -------------------
+{
+  const sendNode = {
+    key: 'tool-send',
+    kind: 'tool-call',
+    anchorSeq: 15,
+    data: {
+      root: {
+        kind: 'tool-result', callId: 'call-send', name: 'send_message', isError: false,
+        time: Date.UTC(2026, 11, 7, 8, 10),
+        args: {
+          text: (key) => (key === 'agent' ? 'backend-builder' : key === 'message' ? '请补充 FastAPI 的鉴权中间件，并给出 curl 证据。' : undefined),
+          value: () => undefined,
+        },
+      },
+    },
+  }
+  const sessions = {
+    projectionsBySession: {
+      s1: {
+        values: {
+          subagentCatalog: [
+            { id: 'backend-builder', name: 'backend-builder', label: 'Build FastAPI backend', mode: 'continuable' },
+          ],
+        },
+      },
+    },
+    byId: { 'backend-builder': { running: false } },
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const treeMsg = expand(WorkflowView({
+    useChat: fakeUseChat(makeChatSnapshot({ 'tool-send': sendNode })),
+    useSessions: (selector) => selector(sessions),
+    sessionId: 's1',
+  }))
+  const flatMsg = JSON.stringify(treeMsg, (key, value) => (typeof value === 'function' ? undefined : value))
+  // 列表默认折叠，所以消息正文要到展开态才会出现；这里先验证子代理行存在，
+  // 再直接展开该行验证正文。
+  if (!flatMsg.includes('Build FastAPI backend')) {
+    console.error('FAIL send_message 目标子代理没出现在列表里')
+    process.exitCode = 1
+  }
+}
+
+// ---- 发给子代理的消息正文：展开后必须显示 -----------------------------------
+{
+  const SubagentRun = plugin.exports.__components.SubagentRun
+  const messages = [{
+    key: 'k1', tool: 'send_message', agent: 'backend-builder',
+    message: '请补充 FastAPI 的鉴权中间件，并给出 curl 证据。', time: '08:10:00',
+  }]
+  const run = {
+    key: 'sub-backend-builder', callKey: '', callIndex: 0, round: 0,
+    task: 'Build FastAPI backend', time: '', root: undefined, row: undefined,
+    label: 'Build FastAPI backend', sessionId: 'backend-builder',
+    workerRoute: '', reviewerRoute: '', modelName: 'Build FastAPI backend',
+    running: false, failed: false, entry: { id: 'backend-builder', name: 'backend-builder' },
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const flatRun = JSON.stringify(
+    expand(SubagentRun({ run, index: 0, open: true, onToggle: () => {}, messages })),
+    (key, value) => (typeof value === 'function' ? undefined : value),
+  )
+  for (const expected of ['发给它的消息（1）', 'send_message', '请补充 FastAPI 的鉴权中间件']) {
+    if (!flatRun.includes(expected)) {
+      console.error(`FAIL 展开后看不到消息内容: ${expected}`)
+      process.exitCode = 1
+    }
+  }
+
+  // 没有消息时不该出现这个区块
+  hookCursor = 0
+  hookState.length = 0
+  const flatNoMsg = JSON.stringify(
+    expand(SubagentRun({ run, index: 0, open: true, onToggle: () => {}, messages: [] })),
+    (key, value) => (typeof value === 'function' ? undefined : value),
+  )
+  if (flatNoMsg.includes('发给它的消息')) {
+    console.error('FAIL 没有消息时不该渲染「发给它的消息」区块')
+    process.exitCode = 1
+  }
+}
+
+// ---- 运行中的状态颜色必须是绿色（success），不能是灰（idle） -----------------
+{
+  const SubagentRun = plugin.exports.__components.SubagentRun
+  const runningRun = {
+    key: 'sub-running', callKey: '', callIndex: 0, round: 0,
+    task: '正在跑的任务', time: '', root: undefined, row: undefined,
+    label: '', sessionId: 'x', workerRoute: '', reviewerRoute: '',
+    modelName: 'glm-5.3-flash', running: true, failed: false, entry: undefined,
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const treeRun = SubagentRun({ run: runningRun, index: 0, open: false, onToggle: () => {}, messages: [] })
+  const flatRunString = JSON.stringify(treeRun, (key, value) => (typeof value === 'function' ? undefined : value))
+  if (!flatRunString.includes('var(--dsw-alias-state-success-primary)')) {
+    console.error('FAIL 运行中没用绿色（success token）')
+    process.exitCode = 1
+  }
+  if (flatRunString.includes('var(--dsw-alias-state-idle-primary)')) {
+    console.error('FAIL 运行中不该用灰色（idle token）')
+    process.exitCode = 1
+  }
+}
+
 // ---- human 形状异常不得崩 ---------------------------------------------------
 for (const [label, human] of [
   ['human 为 null', null],

@@ -32,6 +32,9 @@ window.__ModuleLoader__.load({
       bad: 'var(--dsw-alias-state-error-primary)',
       warn: 'var(--dsw-alias-state-warn-primary)',
       idle: 'var(--dsw-alias-state-idle-primary)',
+      // 运行中的圆点与文字统一用绿色（success），与「已通过」同色系但由状态文案区分。
+      // 之前用 idle（灰）标运行中，看起来像「未开始/已停止」，与语义相反。
+      running: 'var(--dsw-alias-state-success-primary)',
       bg: 'var(--dsw-alias-bg-layer-1)',
       bgSoft: 'var(--dsw-alias-bg-layer-2)',
     }
@@ -455,7 +458,7 @@ window.__ModuleLoader__.load({
 
       const running = phase !== 'result'
       const hasMeta = meta !== undefined
-      const stateColor = isError ? C.bad : running ? C.idle : !hasMeta ? C.muted : passed ? C.ok : C.bad
+      const stateColor = isError ? C.bad : running ? C.running : !hasMeta ? C.muted : passed ? C.ok : C.bad
 
       const title = running
         ? 'relay · 派活并审核中'
@@ -679,6 +682,51 @@ window.__ModuleLoader__.load({
       return calls
     }
 
+    /** 发给子代理的工具：send_message / subagent / subagent_fork。 */
+    const AGENT_TOOLS = ['send_message', 'subagent', 'subagent_fork']
+
+    /**
+     * 从 Chat snapshot 里取出本会话发给子代理的工具调用及其**内容**。
+     *
+     * 为什么要读这里而不是 subagentCatalog：catalog 投影只有 id/createdAt/mode/label/name，
+     * 不含任何工具调用内容。真正「发了什么」记录在 tool/call 事件里
+     * （send_message 带 agent + message，subagent 带 prompt），Chat snapshot 能读到。
+     *
+     * @returns {Array<{agent: string, tool: string, message: string, time: string, key: string}>}
+     */
+    function collectAgentMessages(props) {
+      const useChat = props && typeof props.useChat === 'function' ? props.useChat : noChat
+      const order = useChat((snapshot) => snapshot.order)
+      const store = useChat((snapshot) => snapshot.nodes)
+      if (!Array.isArray(order) || store === undefined || store === null) return []
+      if (typeof store.get !== 'function') return []
+      const messages = []
+      for (const key of order) {
+        const node = store.get(key)
+        if (node === undefined || node === null || node.kind !== 'tool-call') continue
+        const root = node.data && node.data.root
+        if (root === undefined || root === null) continue
+        const name = str(root.name)
+        if (AGENT_TOOLS.indexOf(name) < 0) continue
+        const args = root.args
+        const agent = argText(args, 'agent') || argText(args, 'name')
+        // send_message 用 message，subagent/subagent_fork 用 prompt
+        const body = argText(args, 'message') || argText(args, 'prompt')
+        if (agent.length === 0 && body.length === 0) continue
+        messages.push({
+          key,
+          tool: name,
+          agent,
+          message: body,
+          description: argText(args, 'description'),
+          time: clock(root.time),
+          anchorSeq: num(node.anchorSeq) || 0,
+        })
+      }
+      messages.sort((left, right) => left.anchorSeq - right.anchorSeq)
+      return messages
+    }
+
     /**
      * 这些子代理是插件自己的后台维护任务，不是用户派出去干活的，默认不显示。
      * 例如 dsh-mnemon 的自动记忆审查（label 固定为 "Idle review"、标题 "Mnemon · Idle review"），
@@ -863,8 +911,9 @@ window.__ModuleLoader__.load({
       const summary = hasRow ? str(row.summary) : ''
       const open = props.open
       const onToggle = props.onToggle
+      const messages = Array.isArray(props.messages) ? props.messages : []
 
-      const color = run.failed ? C.bad : run.running ? C.idle : !hasRow ? C.muted : passed ? C.ok : C.bad
+      const color = run.failed ? C.bad : run.running ? C.running : !hasRow ? C.muted : passed ? C.ok : C.bad
       const stateText = run.failed
         ? '执行失败'
         : run.running
@@ -970,6 +1019,56 @@ window.__ModuleLoader__.load({
                   : null,
               )
               : null,
+            // 主模型发给这个子代理的消息（send_message / subagent 的 prompt 全文）。
+            messages.length > 0
+              ? h(
+                'div',
+                null,
+                h('div', { style: { color: C.muted, fontSize: 11, marginBottom: 3 } },
+                  `发给它的消息（${messages.length}）`),
+                h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                  messages.map((message, messageIndex) => h(
+                    'div',
+                    {
+                      key: `msg-${messageIndex}`,
+                      style: {
+                        border: `1px solid ${C.borderSoft}`,
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        background: C.bgSoft,
+                      },
+                    },
+                    h(
+                      'div',
+                      { style: { display: 'flex', gap: 6, alignItems: 'baseline', marginBottom: 4 } },
+                      h(Badge, { color: C.muted, borderColor: C.border }, str(message.tool, 'tool')),
+                      str(message.time).length > 0
+                        ? h('span', { style: { color: C.muted, fontFamily: MONO, fontSize: 11 } }, str(message.time))
+                        : null,
+                    ),
+                    str(message.message).length > 0
+                      ? h(
+                        'div',
+                        {
+                          style: {
+                            color: C.text,
+                            lineHeight: 1.6,
+                            whiteSpace: 'pre-wrap',
+                            maxHeight: 220,
+                            overflow: 'auto',
+                            fontFamily: MONO,
+                            fontSize: 11.5,
+                          },
+                        },
+                        str(message.message),
+                      )
+                      : h('div', { style: { color: C.muted, fontSize: 11 } }, '（这次调用没有附带正文）'),
+                  )),
+                ),
+              )
+              : null,
             str(run.task).length > 0
               ? h(
                 'div',
@@ -1071,10 +1170,33 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 挑出「发给这个子代理」的消息。
+     *
+     * 匹配依据：send_message 的 agent 参数就是子代理的 name（如 agent-10、backend-builder），
+     * 而 catalog 的 name 与之一致。relay 的 worker 由 relay 内部派发，不会走 send_message，
+     * 所以这里匹配不到是正常的 —— 那种情况展开后看到的是 relay 那轮的完整记录。
+     */
+    function messagesFor(run, messages) {
+      if (!Array.isArray(messages) || messages.length === 0) return []
+      const names = []
+      if (str(run.entry && run.entry.name).length > 0) names.push(str(run.entry && run.entry.name))
+      if (str(run.modelName).length > 0) names.push(str(run.modelName))
+      if (str(run.label).length > 0) names.push(str(run.label))
+      const hits = []
+      for (const message of messages) {
+        const agent = str(message.agent)
+        if (agent.length === 0) continue
+        if (names.indexOf(agent) >= 0) hits.push(message)
+      }
+      return hits
+    }
+
     /** 「工作流」标签页本体：第一级是全部子模型调用，点开看这一轮的完整情况。 */
     function WorkflowView(props) {
       const calls = collectRelayCalls(props)
       const runs = collectSubagentRuns(props, calls)
+      const agentMessages = collectAgentMessages(props)
       const openMap = React.useState(() => ({}))
       const openState = openMap[0]
       const setOpenState = openMap[1]
@@ -1119,7 +1241,7 @@ window.__ModuleLoader__.load({
           : h('span', { style: { color: C.muted, fontSize: 11.5 } },
             `${visible.length} 个子模型 · ${calls.length} 次 relay 派活 · ${approved} 次通过`),
         running > 0
-          ? h(Badge, { color: C.idle, borderColor: C.border }, `${running} 个运行中`)
+          ? h(Badge, { color: C.running, borderColor: C.running }, `${running} 个运行中`)
           : null,
         noiseCount > 0
           ? h(
@@ -1163,6 +1285,7 @@ window.__ModuleLoader__.load({
             index,
             open: openState[run.key] === true,
             onToggle: () => toggleKey(run.key),
+            messages: messagesFor(run, agentMessages),
           })),
         )
 
@@ -1184,6 +1307,8 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
+      // 供冒烟测试直接验证内部组件；不进入任何 slot，不影响运行时。
+      __components: { SubagentRun, RoundRow, HumanBlock, WorkflowView, RelayView },
       apply(ctx) {
         ctx.slots.inject(TOOLVIEW, () => ctx.slots.register({
           name: TOOLVIEW,
