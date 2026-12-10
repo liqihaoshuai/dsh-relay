@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0 — 2026-12-10
+
+### 改进
+
+- **路由误填自动纠正。** 常见错误是把 `provider/model` 整体写进 `model`
+  （例如 `provider: "yg"`、`model: "yg/gpt-6.1-sol"`），拼出来变成
+  `yg/yg/gpt-6.1-sol`，运行时只报「没有这个模型」，很难看出是自己写重了。
+  现在会剥掉与本 provider 重复的前缀，并在结果的 `warning` 里如实说明改了什么。
+  只剥「前缀正好等于本 provider」这一种；前缀属于别的厂商时不动，避免误伤。
+- **路由不可用时给出可操作提示。** 除了原始错误，还会列出当前可用的 provider、
+  常见 provider→model 组合，并点明「provider 与 model 要分开填」这条最常见的踩坑。
+  取不到列表时退回只指向 `relay_routes`，不会因为枚举失败而掩盖原报错。
+
+### 测试
+
+- 新增 `test/smoke-route.mjs`：前缀自动纠正、不可用路由的提示内容、
+  纠正提示与「同源审核」提示共存。
+- 新增 `test/smoke-route-edge.mjs`：正常路由不被误改、非本 provider 前缀不被误剥、
+  空路由回退父会话、完全无路由时报「路由未确定」、`llm` 缺 `listProviders` 时不崩。
+
 ## 0.5.0 — 2026-12-10
 
 ### 修复

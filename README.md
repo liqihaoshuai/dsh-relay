@@ -72,7 +72,7 @@ pnpm add "git+https://github.com/liqihaoshuai/dsh-relay.git"
 | `task` | 必填，要做的事，worker 拿到的就是这段话 |
 | `acceptance` | 验收标准，逐条列可检查条件；不写就只能凭任务本身判断，容易放水 |
 | `context` | 补充上下文：相关文件、既有约定、已知坑、不能动的范围 |
-| `worker` / `reviewer` | 覆盖执行 / 审核子模型的路由 `{provider, model, reasoning_effort}` |
+| `worker` / `reviewer` | 覆盖执行 / 审核子模型的路由 `{provider, model, reasoning_effort}`。**provider 与 model 分开填**：provider 只写厂商名（如 `"yg"`），model 只写模型名（如 `"gpt-6.1-sol"`），不要写成 `"yg/gpt-6.1-sol"` |
 | `max_rounds` | 覆盖轮次上限 |
 | `scope` | 限定指纹比对的子路径数组，如 `["src/api"]` |
 | `verify_workspace` | 关掉工作区指纹比对，纯咨询类任务用 |

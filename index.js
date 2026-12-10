@@ -848,9 +848,65 @@ export function apply(ctx, rawConfig) {
     const inheritedModel = typeof inherited?.model === 'string' ? inherited.model : ''
     const inheritedEffort = typeof inherited?.reasoningEffort === 'string' ? inherited.reasoningEffort : ''
     const provider = str(requested?.provider) || fallback.provider || inheritedProvider
-    const model = str(requested?.model) || fallback.model || inheritedModel
+    let model = str(requested?.model) || fallback.model || inheritedModel
     const reasoningEffort = str(requested?.reasoning_effort) || fallback.reasoningEffort || inheritedEffort
-    return { provider, model, reasoningEffort }
+    // 常见误填：把 "provider/model" 整体写进 model（例如 provider=yg、model=yg/gpt-6.1-sol），
+    // 拼出来变成 "yg/yg/gpt-6.1-sol"，运行时只会报「没有这个模型」，很难看出是自己写重了。
+    // 这里直接剥掉重复的 provider 前缀，并把这件事记下来，供上层提示。
+    let modelPrefixFixed = ''
+    if (provider && model.startsWith(`${provider}/`)) {
+      const stripped = model.slice(provider.length + 1)
+      if (stripped.length > 0) {
+        modelPrefixFixed = model
+        model = stripped
+      }
+    }
+    return { provider, model, reasoningEffort, modelPrefixFixed }
+  }
+
+  /**
+   * 生成一条「可用路由」提示，附在路由错误后面。
+   *
+   * 失败信息里只说「没有这个模型」使用者仍要自己回去翻 relay_routes；
+   * 这里直接把当前环境的 provider 与（尽量）模型名列出来，并点明正确填法。
+   * 任何一步失败都只是少一段提示，绝不让它影响上面的原始报错。
+   * @returns {Promise<string>} 提示文本，可能为空串。
+   */
+  async function routeHint() {
+    try {
+      if (typeof ctx.llm?.listProviders !== 'function') return ''
+      const providers = await ctx.llm.listProviders()
+      if (!Array.isArray(providers) || providers.length === 0) return ''
+      const ids = providers
+        .map((item) => (item !== null && typeof item === 'object' ? str(item.id) || str(item.provider) : ''))
+        .filter((id) => id.length > 0)
+      if (ids.length === 0) return ''
+      const lines = ['当前可用的 provider：' + ids.join('、') + '。',
+        '提示：provider 与 model 分开填——provider 只写厂商名（如 "yg"），model 只写模型名（如 "gpt-6.1-sol"），不要在 model 里重复 provider 前缀。']
+      // 只对最常见的两三个 provider 取模型名，避免一次调用打太多请求。
+      const detail = []
+      if (typeof ctx.llm?.listModels === 'function') {
+        for (const id of ids.slice(0, 3)) {
+          try {
+            const models = await ctx.llm.listModels(id)
+            if (Array.isArray(models) && models.length > 0) {
+              const names = models
+                .map((m) => (m !== null && typeof m === 'object' ? str(m.id) || str(m.model) : ''))
+                .filter((n) => n.length > 0)
+                .slice(0, 8)
+              if (names.length > 0) detail.push(`  ${id}: ${names.join(', ')}`)
+            }
+          } catch {
+            // 单个 provider 取不到模型就跳过，不影响其余提示。
+          }
+        }
+      }
+      if (detail.length > 0) lines.push('常见组合：', ...detail)
+      lines.push('完整列表请调用 relay_routes。')
+      return lines.join('\n')
+    } catch {
+      return ''
+    }
   }
 
   /**
@@ -875,9 +931,11 @@ export function apply(ctx, rawConfig) {
     try {
       await ctx.llm.resolveCallConfig(callConfig, signal)
     } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      const hint = await routeHint()
       throw new Error(
-        `relay: ${role} 路由 "${route.provider}/${route.model}" 不可用：${error instanceof Error ? error.message : String(error)}。`
-        + '调用 relay_routes 可查看当前可用的 provider/model。',
+        `relay: ${role} 路由 "${route.provider}/${route.model}" 不可用：${detail}。`
+        + (hint.length > 0 ? `\n${hint}` : '调用 relay_routes 可查看当前可用的 provider/model。'),
       )
     }
   }
@@ -1244,9 +1302,18 @@ export function apply(ctx, rawConfig) {
       const input = { task, acceptance, context: contextText, cwd }
       const workerRouteLabel = `${workerRoute.provider}/${workerRoute.model}`
       const reviewerRouteLabel = `${reviewerRoute.provider}/${reviewerRoute.model}`
-      const warning = workerRouteLabel === reviewerRouteLabel
+      // 路由里 model 误带 provider 前缀时，resolveRoute 已自动剥掉；这里如实告诉用户改过。
+      const prefixNotes = []
+      if (workerRoute.modelPrefixFixed) {
+        prefixNotes.push(`worker 的 model 原本写成 "${workerRoute.modelPrefixFixed}"，已去掉重复的 provider 前缀，按 model="${workerRoute.model}" 使用。`)
+      }
+      if (reviewerRoute.modelPrefixFixed) {
+        prefixNotes.push(`reviewer 的 model 原本写成 "${reviewerRoute.modelPrefixFixed}"，已去掉重复的 provider 前缀，按 model="${reviewerRoute.model}" 使用。`)
+      }
+      const routeWarning = workerRouteLabel === reviewerRouteLabel
         ? `worker 与 reviewer 是同一个模型（${workerRouteLabel}），自我审核容易放过问题；建议给 reviewer 换一个厂商的模型。`
         : ''
+      const warning = [routeWarning, ...prefixNotes].filter((line) => line.length > 0).join(' ')
 
       log?.info?.(`relay 开始：worker=${workerRouteLabel} reviewer=${reviewerRouteLabel} maxRounds=${maxRounds}`)
 
