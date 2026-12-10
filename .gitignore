@@ -16,6 +16,10 @@ Thumbs.db
 .idea/
 *.swp
 
+# 本地备份（回滚用，不入库）
+*.bak
+*.bak-*
+
 # 探针与实测产物（本地调试时产生，不入库）
 relay-probe/
 relay-probe2/

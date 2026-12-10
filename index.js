@@ -21,11 +21,26 @@
 //      人工节点走 userQuestions 服务，缺服务或调用方是子代理时安静降级，
 //      绝不因为「问不到人」把整次派活搞挂。
 
-import { readdir, stat } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 
 export const name = 'relay'
 export const inject = ['tools', 'subagents', 'llm', 'systemPrompt']
+// 仅用于测试：导出证据读取与载荷组装，便于在不启动模型的条件下验证审核方实际收到什么。
+export { collectFileEvidence, reviewerPayload }
+
+/**
+ * 交给审核方的证据里，单个改动文件最多读多少字符。
+ * 审核方需要看到真实的代码片段才能核对，但整仓库全量塞进去会撑爆上下文，
+ * 所以按「变更文件」逐个读、每个截断，并有总预算。
+ */
+const EVIDENCE_PER_FILE = 6000
+/** 一轮最多附多少个改动文件的正文（超出只给文件名清单）。 */
+const EVIDENCE_MAX_FILES = 12
+/** 一轮附带的文件正文总字符预算。 */
+const EVIDENCE_TOTAL = 48000
+/** 超过这个大小的文件不读正文，只报大小（多半是数据/二进制，不该进审核上下文）。 */
+const EVIDENCE_MAX_BYTES = 512 * 1024
 
 /** 扫描工作区指纹时默认跳过的目录名。 */
 const DEFAULT_IGNORE = [
@@ -44,6 +59,10 @@ const REVIEWER_SYSTEM = [
   '审核原则：',
   '1. 只依据给出的材料与证据判断，不脑补你没看到的东西；材料不足以下结论时，判为不通过并说明缺什么。',
   '2. 逐条对照「验收标准」。标准里每一条都必须能在交付物里找到对应证据。',
+  '2a. changed_file_contents 是评审方可直接核对的真实代码/文本（从磁盘读出），它的证据力高于 worker_report。'
+    + 'worker 说改了 A、代码里确实是 A，就算满足；worker 说得天花乱坠但代码没改或没落地，算不满足。',
+  '2b. 只有当「交付物里确实缺少判定所需的内容」时才判不通过，并明确指出缺哪一项。'
+    + '如果代码本身已经能证明，就不要以「worker 没有贴出源码」为由驳回——那属于重复要求。',
   '3. 客观证据优先于执行者的自述。执行者声称改了文件但工作区指纹显示无变化，这是严重问题，必须列为 blocker。',
   '4. 工作区指纹是整个工作目录的比对结果，而该目录可能同时被其他会话写入。**不要把与任务无关的文件改动直接算作执行者的违规**；只有在改动确实落在任务目标范围内、或执行者的自述与证据直接矛盾时，才据此判定。',
   '5. 空话、占位符、TODO、只改了注释、只写了计划没落地、把任务重述一遍当成完成 —— 一律不通过。',
@@ -349,11 +368,26 @@ function workerSystemPrompt() {
     '3. 不要触碰与任务无关的文件；不要做没人要求的重构。',
     '4. 任务描述里的「验收标准」是唯一验收口径，逐条满足。',
     '',
-    '收尾时必须给出简短报告，包含：',
-    '- 改了哪些文件（完整路径）',
-    '- 怎么验证的（跑了什么命令、看到什么输出）',
-    '- 还有什么没解决',
-    '报告要如实。没做到的事写没做到，不要粉饰。',
+    '收尾时必须给出结构化交付报告，让审核方一眼看清改了什么，不必逐个去核实。固定按下面五节写，缺节视为未完成：',
+    '',
+    '## 改动文件',
+    '逐个列出完整路径，并附**实际落地后的关键代码片段**（每段 3–30 行，粘贴真实内容，不要写「已修改」代替）。',
+    '新建文件要写出文件作用与核心实现；删除/改名要写明原路径与新路径。',
+    '',
+    '## 验证证据',
+    '列出真正跑过的命令与**原始输出关键行及退出码**（例如 `pytest -q → 12 passed`、`vue-tsc → exit 0`）。',
+    '没跑就写「未运行」。禁止编造命令输出或把计划写成已完成。',
+    '',
+    '## 验收标准对照',
+    '逐条抄验收标准的每一条，后面直接写满足/未满足 + 一句依据（哪个文件、哪条命令）。',
+    '',
+    '## 未解决与残留风险',
+    '如实写没做到的部分、已知限制、需要主模型或用户决定的事项；没有就写「无」。',
+    '',
+    '## 一句话结论',
+    '用一句话说明这次交付是否可直接使用。',
+    '',
+    '报告要如实。没做到的事写没做到，不要粉饰。片段必须是落盘后的真实代码，不是设想。',
   ].join('\n')
 }
 
@@ -692,7 +726,7 @@ function workerUserMessage(input, round, previous, issues) {
  * @returns {string} 待审核的 JSON 文本。
  */
 function reviewerPayload(params) {
-  const { input, round, attempt, delta, scanEnabled, truncated, previousIssues, scanScope } = params
+  const { input, round, attempt, delta, scanEnabled, truncated, previousIssues, scanScope, fileEvidence } = params
   return JSON.stringify({
     task: input.task,
     acceptance_criteria: input.acceptance || '（未提供，请按任务本身判断完成度）',
@@ -702,8 +736,8 @@ function reviewerPayload(params) {
     workspace_evidence: scanEnabled
       ? {
         note: scanScope.length > 0
-          ? `派活前后对工作目录下这些范围做 (size, mtime) 指纹比对的结果：${scanScope.join('、')}。范围之外的改动与本次派活无关，不要计入。truncated=true 表示扫描达到上限，证据不完整。`
-          : '派活前后对整个工作目录做 (size, mtime) 指纹比对的结果；该目录可能同时被其他会话写入，与本任务无关的改动不要计入执行者的违规。truncated=true 表示扫描达到上限，证据不完整。',
+          ? `派活前后对工作目录下这些范围做指纹比对的结果：${scanScope.join('、')}。范围之外的改动与本次派活无关，不要计入。truncated=true 表示扫描达到上限，证据不完整。`
+          : '派活前后对整个工作目录做指纹比对的结果；该目录可能同时被其他会话写入，与本任务无关的改动不要计入执行者的违规。truncated=true 表示扫描达到上限，证据不完整。',
         scope: scanScope.length > 0 ? scanScope : '（整个工作目录）',
         truncated,
         changed_files: delta.changed,
@@ -713,9 +747,83 @@ function reviewerPayload(params) {
         no_change: delta.total === 0,
       }
       : { note: '本次未启用工作区指纹比对。' },
+    // 改动文件的实际内容：审核方据此直接核对实现，不必只凭 worker 自述。
+    changed_file_contents: fileEvidence && fileEvidence.length > 0
+      ? {
+        note: '下面是从磁盘直接读出的本轮改动文件内容（每个文件已截断；binary / too_large 表示未读正文）。'
+          + '这些内容优先于 worker 自述：自述与代码不一致时以代码为准。',
+        files: fileEvidence,
+      }
+      : { note: '本轮没有可读取的改动文件正文。' },
     previous_rejection: previousIssues.length > 0 ? previousIssues : undefined,
     worker_report: attempt,
   }, null, 2)
+}
+
+/**
+ * 读取本轮改动文件的实际内容，作为审核方的直接证据。
+ *
+ * 只读文本类文件；二进制、超大文件、读不到的只记录状态，不中断审核。
+ * 这样审核方可以真正核对「代码改成了什么」，而不是只看到文件名与大小。
+ * @param {string} root 工作目录。
+ * @param {{added: string[], changed: string[]}} delta 本轮变更摘要。
+ * @param {AbortSignal} [signal] 取消信号。
+ * @returns {Promise<Array<object>>} 逐文件证据。
+ */
+async function collectFileEvidence(root, delta, signal) {
+  const candidates = []
+  for (const entry of [...delta.changed, ...delta.added]) {
+    if (!candidates.includes(entry)) candidates.push(entry)
+    if (candidates.length >= EVIDENCE_MAX_FILES) break
+  }
+  const evidence = []
+  let budget = EVIDENCE_TOTAL
+  for (const relativePath of candidates) {
+    signal?.throwIfAborted?.()
+    if (budget <= 0) {
+      evidence.push({ path: relativePath, status: 'skipped_budget' })
+      continue
+    }
+    const full = join(root, relativePath)
+    let info
+    try {
+      info = await stat(full)
+    } catch {
+      evidence.push({ path: relativePath, status: 'unreadable' })
+      continue
+    }
+    if (!info.isFile()) {
+      evidence.push({ path: relativePath, status: 'not_a_file' })
+      continue
+    }
+    if (info.size > EVIDENCE_MAX_BYTES) {
+      evidence.push({ path: relativePath, status: 'too_large', bytes: info.size })
+      continue
+    }
+    let text
+    try {
+      text = await readFile(full, 'utf8')
+    } catch {
+      evidence.push({ path: relativePath, status: 'unreadable' })
+      continue
+    }
+    // 含 NUL 的按二进制处理：读成文本会变乱码，进审核上下文没有意义。
+    if (text.includes('\u0000')) {
+      evidence.push({ path: relativePath, status: 'binary', bytes: info.size })
+      continue
+    }
+    const limit = Math.min(EVIDENCE_PER_FILE, budget)
+    const clipped = text.length > limit
+    evidence.push({
+      path: relativePath,
+      status: 'ok',
+      bytes: info.size,
+      truncated: clipped,
+      content: clip(text, limit),
+    })
+    budget -= Math.min(text.length, limit)
+  }
+  return evidence
 }
 
 /**
@@ -1264,6 +1372,11 @@ export function apply(ctx, rawConfig) {
             issues: [{ severity: 'blocker', problem: '执行者没有产出可审核的报告', fix_hint: '完成任务并给出改动与验证说明' }],
           }
         } else {
+          // 把本轮改动文件的实际内容读出来交给审核方：否则它只能看到文件名与大小，
+          // 遇到「源码是否正确」这类验收标准在物理上无法核实，只能按规则驳回。
+          const fileEvidence = scanEnabled && cwd
+            ? await collectFileEvidence(cwd, delta, signal)
+            : []
           const payload = reviewerPayload({
             input,
             round,
@@ -1273,6 +1386,7 @@ export function apply(ctx, rawConfig) {
             truncated,
             previousIssues,
             scanScope,
+            fileEvidence,
           })
           verdict = (await runReviewer({ payload, route: reviewerRoute, signal })).verdict
         }

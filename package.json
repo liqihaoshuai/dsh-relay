@@ -1,6 +1,6 @@
 {
   "name": "dsh-subagent-relay",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "DSH 审核返修环插件：把任务派给独立子代理执行，再由另一个模型独立审核，不通过就带驳回意见打回重做，直到通过或轮次用尽。派发前出确认清单、连续驳回后升级给人拍板，并提供按会话展示每次子模型调用结果的面板。",
   "type": "module",
   "main": "index.js",
@@ -22,8 +22,8 @@
     "test/"
   ],
   "scripts": {
-    "test": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-human.mjs && node test/smoke-meta.mjs && node test/smoke-client.mjs",
-    "test:host": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-human.mjs && node test/smoke-meta.mjs",
+    "test": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-human.mjs && node test/smoke-meta.mjs && node test/smoke-evidence.mjs && node test/smoke-client.mjs",
+    "test:host": "node test/smoke-basic.mjs && node test/smoke-rounds.mjs && node test/smoke-scope.mjs && node test/smoke-human.mjs && node test/smoke-meta.mjs && node test/smoke-evidence.mjs",
     "test:client": "node test/smoke-client.mjs"
   },
   "engines": {
