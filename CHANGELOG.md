@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0 — 2026-12-10
+
+### 修复
+
+- **人机升级节点在「阈值 > 轮次上限」时完全失效。** 配置 `escalateAfter: 3` 而
+  `max_rounds: 2` 时，永远走不到第 3 轮驳回，人一次都不会被问，两轮跑完直接结束。
+  现在实际阈值按本次轮次上限收口（`max(1, min(escalateAfter, maxRounds))`），
+  保证轮次用尽之前至少问人一次。被收口时 roadmap 会明确写出原因。
+- **关闭指纹比对时「防空转」会误杀每一轮。** `verify_workspace: false` 或
+  `workspaceScan.enabled: false` 时 `delta` 恒为 0，原逻辑用它判断「连续两轮没动手」，
+  导致第 2 轮必然被判定 no-progress 提前终止。现在只在启用指纹比对时才做这个判断。
+  开启扫描时的防空转行为不变。
+
+### 测试
+
+- 新增 `test/smoke-escalate-cap.mjs`：阈值收口到轮次上限、单轮也触发升级、
+  `escalateAfter: 0` 仍表示关闭、未超上限时文案不出现收口说明。
+- `test/smoke-rounds.mjs` 的防空转场景保持通过，确认修复没有削弱原有保护。
+
 ## 0.6.0 — 2026-12-10
 
 ### 改进

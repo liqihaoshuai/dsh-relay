@@ -1372,6 +1372,10 @@ export function apply(ctx, rawConfig) {
         }
       }
 
+      // 实际生效的升级阈值：配置值按本次轮次上限收口，避免「阈值 > 轮次上限」导致永远不会问人。
+      const effectiveEscalateAfter = config.humanReview.escalateAfter > 0
+        ? Math.max(1, Math.min(config.humanReview.escalateAfter, maxRounds))
+        : 0
       const human = {
         available: humanAvailable,
         roadmap: [
@@ -1379,8 +1383,11 @@ export function apply(ctx, rawConfig) {
             ? (confirmed ? '确认清单：已过目' : '确认清单：未通过，未派发')
             : `确认清单：${config.humanReview.confirmBeforeStart ? '问不到人，跳过' : '已关闭'}`,
           '轮次派发与独立审核',
-          config.humanReview.escalateAfter > 0 && humanAvailable
-            ? `连续驳回 ${config.humanReview.escalateAfter} 轮后请你拍板`
+          effectiveEscalateAfter > 0 && humanAvailable
+            ? (effectiveEscalateAfter === maxRounds && config.humanReview.escalateAfter > maxRounds
+              // 配置值被收口时要说明，否则用户以为改配置没生效。
+              ? `连续驳回 ${effectiveEscalateAfter} 轮后请你拍板（配置的 ${config.humanReview.escalateAfter} 轮超过轮次上限，按 ${effectiveEscalateAfter} 轮执行）`
+              : `连续驳回 ${effectiveEscalateAfter} 轮后请你拍板`)
             : '驳回后自动重做，不打断你',
         ],
         notes: humanNotes,
@@ -1489,7 +1496,11 @@ export function apply(ctx, rawConfig) {
         }
 
         // 防空转：本轮与上轮指纹一致且上轮也没通过，说明 worker 没真正动手。
-        if (round > 1 && delta.total === 0 && lastDelta.total === 0) {
+        //
+        // 只在**启用了指纹比对**时才成立。关掉扫描（verify_workspace:false 或
+        // workspaceScan.enabled:false）时 delta 恒为 0，拿它判断「没动手」会把
+        // 每一轮都误判成零进展，第 2 轮就被掐掉——这是错误的证据。
+        if (scanEnabled && round > 1 && delta.total === 0 && lastDelta.total === 0) {
           stoppedReason = 'no-progress'
           finalSummary = `${finalSummary}（连续两轮工作区零变化，提前终止）`
           break
@@ -1501,7 +1512,8 @@ export function apply(ctx, rawConfig) {
 
         // ── 第二个人工节点：连续驳回达到阈值后请人拍板 ───────────────────
         rejectedInARow += 1
-        const threshold = config.humanReview.escalateAfter
+        // 阈值已在上面按轮次上限收口（effectiveEscalateAfter），这里直接用。
+        const threshold = effectiveEscalateAfter
         const reached = threshold > 0 && rejectedInARow >= threshold
         // 「每次驳回都问」= 阈值 1；「只在连续才问」按配置；关掉的问不到也就没有。
         const shouldAsk = humanAvailable && humanMode !== 'off' && (humanMode === 'always' ? true : reached)
