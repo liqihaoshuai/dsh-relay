@@ -486,7 +486,7 @@ function parseRouteSwitch(guidance, options = {}) {
  * @returns {Array<{path: string, reason: string}>} 候选清单。
  */
 function evidenceTargets(params) {
-  const { delta, history, referenced, scanRoot, requested } = params
+  const { delta, history, referenced, requested } = params
   const targets = []
   const seen = new Set()
   const push = (path, reason) => {
@@ -504,7 +504,6 @@ function evidenceTargets(params) {
     for (const path of entry?.changed_files ?? []) push(path, 'history')
     for (const path of entry?.added_files ?? []) push(path, 'history')
   }
-  void scanRoot
   return targets
 }
 
