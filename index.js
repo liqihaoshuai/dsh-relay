@@ -128,6 +128,10 @@ function normalizeConfig(raw) {
 
 /**
  * 归一化「限定扫描范围」配置：去空、去重、统一正斜杠、去掉首尾斜杠。
+ *
+ * 绝对路径（Windows 的 `D:/xxx`、POSIX 的 `/xxx`、UNC 的 `//host/share`）
+ * 必须原样保留盘符/根，不能当成相对路径处理——否则会被拼到 cwd 下面，
+ * 变成一个不存在的路径，扫描结果恒为空。见 resolveScanPath。
  * @param {unknown} value 配置值。
  * @returns {string[]} 归一化后的子路径列表。
  */
@@ -136,11 +140,45 @@ function normalizeIncludes(value) {
   const list = []
   for (const item of value) {
     if (typeof item !== 'string') continue
-    const cleaned = item.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const unified = item.trim().replace(/\\/g, '/')
+    if (unified.length === 0 || unified === '.') continue
+    // 绝对路径只去掉末尾斜杠；相对路径两端都去。
+    const absolute = isAbsolutePath(unified)
+    const cleaned = absolute
+      ? unified.replace(/\/+$/, '')
+      : unified.replace(/^\/+|\/+$/g, '')
     if (cleaned.length === 0 || cleaned === '.') continue
     if (!list.includes(cleaned)) list.push(cleaned)
   }
   return list
+}
+
+/**
+ * 判断一个已统一为正斜杠的路径是否为绝对路径。
+ *
+ * 认三种形态：Windows 盘符（`C:/`）、UNC（`//server/share`）、POSIX 根（`/`）。
+ * 只做形态判断，不访问文件系统。
+ * @param {string} value 已把反斜杠换成正斜杠的路径。
+ * @returns {boolean} true 表示绝对路径。
+ */
+function isAbsolutePath(value) {
+  if (typeof value !== 'string' || value.length === 0) return false
+  if (/^[A-Za-z]:\//.test(value)) return true
+  if (value.startsWith('//')) return true
+  return value.startsWith('/')
+}
+
+/**
+ * 把一个扫描范围项解析成实际文件系统路径。
+ *
+ * 绝对路径原样返回；相对路径按 root 拼接。这是「项目在别的盘/别的目录」
+ * 这种派活能正确比对指纹的前提。
+ * @param {string} root 工作目录。
+ * @param {string} entry 归一化后的扫描范围项。
+ * @returns {string} 实际路径。
+ */
+function resolveScanPath(root, entry) {
+  return isAbsolutePath(entry) ? entry : join(root, entry)
 }
 
 /** 取非空字符串，否则空串。 */
@@ -168,8 +206,9 @@ async function snapshotWorkspace(root, options, signal) {
   const files = new Map()
   let truncated = false
   // 只扫指定子树时，从每个范围目录起步；否则从根扫。
+  // 范围项可能是绝对路径（项目在别的盘/目录），统一交给 resolveScanPath 解析。
   const queue = includes.length > 0
-    ? includes.map((entry) => ({ dir: join(root, entry), depth: 0, prefix: entry }))
+    ? includes.map((entry) => ({ dir: resolveScanPath(root, entry), depth: 0, prefix: entry }))
     : [{ dir: root, depth: 0, prefix: '' }]
   while (queue.length > 0) {
     signal?.throwIfAborted?.()
@@ -705,14 +744,14 @@ function workerUserMessage(input, round, previous, issues) {
     sections.push(`<任务>\n${input.task}\n</任务>`)
     if (input.acceptance) sections.push(`<验收标准>\n${input.acceptance}\n</验收标准>`)
     if (input.context) sections.push(`<补充上下文>\n${input.context}\n</补充上下文>`)
-    if (input.cwd) sections.push(`<工作目录>\n${input.cwd}\n</工作目录>`)
-  } else {
-    sections.push(
+    if (input.cwd) sections.push(`<工作目录>\n${input.cwd}\n</工作目录>\n所有文件操作都在这个目录下进行；它与当前会话所在目录不同，以这里为准。`)
+  } else {    sections.push(
       `这是第 ${round} 轮。你上一轮的交付物被独立审核驳回，请只修被指出的问题，已经通过的部分不要推倒重来。`,
       `<任务>\n${input.task}\n</任务>`,
     )
     if (input.acceptance) sections.push(`<验收标准>\n${input.acceptance}\n</验收标准>`)
     if (input.context) sections.push(`<补充上下文>\n${input.context}\n</补充上下文>`)
+    if (input.cwd) sections.push(`<工作目录>\n${input.cwd}\n</工作目录>\n所有文件操作都在这个目录下进行；它与当前会话所在目录不同，以这里为准。`)
     sections.push(`<上一轮交付报告>\n${clip(previous, 6000)}\n</上一轮交付报告>`)
     sections.push(`<审核驳回意见>\n${renderIssues(issues)}\n</审核驳回意见>`)
     sections.push('现在动手修正，完成后同样给出报告。')
@@ -1080,9 +1119,18 @@ export function apply(ctx, rawConfig) {
       },
       scope: {
         type: 'array',
-        description: '限定指纹比对的子路径（相对工作目录），例如 ["src/api"]。省略则比对整个工作目录。'
-          + '工作目录被多个会话共用时强烈建议指定，否则别的会话写的文件会被算到执行者头上。',
+        description: '限定指纹比对的子路径，例如 ["src/api"]。可以是相对当前工作目录的路径，'
+          + '也可以是绝对路径（项目在别的盘/目录时必须用绝对路径，否则扫不到）。'
+          + '省略则比对整个工作目录。工作目录被多个会话共用时强烈建议指定，'
+          + '否则别的会话写的文件会被算到执行者头上。',
         items: { type: 'string' },
+      },
+      workspace: {
+        type: 'string',
+        description: '实际被修改的项目根目录（绝对路径）。当前会话的工作目录与要改的项目不在同一处时必填——'
+          + '例如会话在 D:\\workspace，而任务要改 D:\\webgis\\some-project。'
+          + '指定后，指纹比对、改动文件内容读取、以及执行者的工作目录都会以它为准。'
+          + '省略则使用当前会话的工作目录。',
       },
     },
     required: ['task'],
@@ -1298,7 +1346,36 @@ export function apply(ctx, rawConfig) {
       await assertRoute(workerRoute, signal, 'worker')
       await assertRoute(reviewerRoute, signal, 'reviewer')
 
-      const cwd = resolveCwd(ctx, parent)
+      // workspace 覆盖会话的默认工作目录：任务要改的项目与会话所在目录不同时，
+      // 指纹比对、改动文件读取、以及执行者看到的工作目录都必须指向真实项目，
+      // 否则 worker 干了活、审核方按错误目录比对会判定「零改动」。
+      const sessionCwd = resolveCwd(ctx, parent)
+      const requestedWorkspace = typeof args?.workspace === 'string' ? args.workspace.trim() : ''
+      const cwdOverrideNotes = []
+      let cwd = sessionCwd
+      if (requestedWorkspace.length > 0) {
+        if (!isAbsolutePath(requestedWorkspace.replace(/\\/g, '/'))) {
+          throw new Error(
+            `relay: workspace 必须是绝对路径，收到 "${requestedWorkspace}"。`
+            + '例如 "D:\\webgis\\some-project"。',
+          )
+        }
+        try {
+          const info = await stat(requestedWorkspace)
+          if (!info.isDirectory()) {
+            throw new Error(`relay: workspace 指向的不是目录："${requestedWorkspace}"。`)
+          }
+          cwd = requestedWorkspace
+          if (sessionCwd.length > 0 && cwd !== sessionCwd) {
+            cwdOverrideNotes.push(`本次派活以 "${cwd}" 为工作目录（会话默认是 "${sessionCwd}"）。`)
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          // 目录不存在时给出明确报错，而不是让它退化成「扫描不到任何文件」。
+          throw new Error(`relay: workspace 不可用："${requestedWorkspace}"（${detail}）。`)
+        }
+      }
+
       const input = { task, acceptance, context: contextText, cwd }
       const workerRouteLabel = `${workerRoute.provider}/${workerRoute.model}`
       const reviewerRouteLabel = `${reviewerRoute.provider}/${reviewerRoute.model}`
@@ -1313,7 +1390,7 @@ export function apply(ctx, rawConfig) {
       const routeWarning = workerRouteLabel === reviewerRouteLabel
         ? `worker 与 reviewer 是同一个模型（${workerRouteLabel}），自我审核容易放过问题；建议给 reviewer 换一个厂商的模型。`
         : ''
-      const warning = [routeWarning, ...prefixNotes].filter((line) => line.length > 0).join(' ')
+      const warning = [routeWarning, ...prefixNotes, ...cwdOverrideNotes].filter((line) => line.length > 0).join(' ')
 
       log?.info?.(`relay 开始：worker=${workerRouteLabel} reviewer=${reviewerRouteLabel} maxRounds=${maxRounds}`)
 

@@ -27,3 +27,6 @@ relay-e2e/
 relay-label-probe/
 relay-scope-probe/
 relay-view-probe/
+
+# npm pack 产物
+*.tgz

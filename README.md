@@ -74,7 +74,8 @@ pnpm add "git+https://github.com/liqihaoshuai/dsh-relay.git"
 | `context` | 补充上下文：相关文件、既有约定、已知坑、不能动的范围 |
 | `worker` / `reviewer` | 覆盖执行 / 审核子模型的路由 `{provider, model, reasoning_effort}`。**provider 与 model 分开填**：provider 只写厂商名（如 `"yg"`），model 只写模型名（如 `"gpt-6.1-sol"`），不要写成 `"yg/gpt-6.1-sol"` |
 | `max_rounds` | 覆盖轮次上限 |
-| `scope` | 限定指纹比对的子路径数组，如 `["src/api"]` |
+| `scope` | 限定指纹比对的子路径数组，如 `["src/api"]`。可以填相对路径，也可以填绝对路径（项目在别的盘时必须用绝对路径） |
+| `workspace` | 实际被修改的项目根目录（绝对路径）。会话工作目录与项目不在同一处时**必须**填，否则指纹比对不到改动、审核方会误判「什么都没做」 |
 | `verify_workspace` | 关掉工作区指纹比对，纯咨询类任务用 |
 
 返回结果重点看 `passed`、`summary`、`history` 和 `stopped_reason`。其中 `max-rounds`、`no-progress` 不代表完成。
