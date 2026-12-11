@@ -26,21 +26,28 @@ import { join, relative, sep } from 'node:path'
 
 export const name = 'relay'
 export const inject = ['tools', 'subagents', 'llm', 'systemPrompt']
-// 仅用于测试：导出证据读取与载荷组装，便于在不启动模型的条件下验证审核方实际收到什么。
-export { collectFileEvidence, reviewerPayload }
+// 仅用于测试：导出证据读取、载荷组装与路径归一化，便于在不启动模型的条件下验证
+// 审核方实际收到什么、以及扫描范围解析成什么路径。
+export { collectFileEvidence, reviewerPayload, normalizeIncludes, resolveScanPath }
 
 /**
  * 交给审核方的证据里，单个改动文件最多读多少字符。
  * 审核方需要看到真实的代码片段才能核对，但整仓库全量塞进去会撑爆上下文，
  * 所以按「变更文件」逐个读、每个截断，并有总预算。
  */
-const EVIDENCE_PER_FILE = 6000
-/** 一轮最多附多少个改动文件的正文（超出只给文件名清单）。 */
+const EVIDENCE_PER_FILE = 9000
+/** 审核方明确要材料时，单文件放大到这个上限（仍保留结构骨架，不整文灌进去）。 */
+const EVIDENCE_PER_FILE_EXPANDED = 24000
+/** 一轮最多附多少个文件的正文（超出只给文件名清单）。 */
 const EVIDENCE_MAX_FILES = 12
 /** 一轮附带的文件正文总字符预算。 */
-const EVIDENCE_TOTAL = 48000
+const EVIDENCE_TOTAL = 60000
+/** 审核方点名要材料、或补充取证的预算。 */
+const EVIDENCE_TOTAL_EXPANDED = 160000
 /** 超过这个大小的文件不读正文，只报大小（多半是数据/二进制，不该进审核上下文）。 */
 const EVIDENCE_MAX_BYTES = 512 * 1024
+/** 每一轮里最多允许「补证据后重审」几次（不计入 worker 轮次）。 */
+const EVIDENCE_RETRY_LIMIT = 2
 
 /** 扫描工作区指纹时默认跳过的目录名。 */
 const DEFAULT_IGNORE = [
@@ -67,11 +74,16 @@ const REVIEWER_SYSTEM = [
   '4. 工作区指纹是整个工作目录的比对结果，而该目录可能同时被其他会话写入。**不要把与任务无关的文件改动直接算作执行者的违规**；只有在改动确实落在任务目标范围内、或执行者的自述与证据直接矛盾时，才据此判定。',
   '5. 空话、占位符、TODO、只改了注释、只写了计划没落地、把任务重述一遍当成完成 —— 一律不通过。',
   '6. 不要替执行者补全缺失的实现。你只判定，不施工。',
+  '7. 区分「产物不合格」与「材料没给够」：如果交付物看起来已经做了，你只是**看不到**判定所需的那个文件/那段代码/那条命令输出，'
+    + '这属于材料问题，不要当成产物缺陷。这种情况必须把 evidence_gap 设为 true，'
+    + '并在 evidence_needed 里逐条写出你要的具体文件路径（相对工作目录）或具体材料，'
+    + '插件会先把这些材料补给你重审，而不是让执行者盲目重做。只有产物本身有问题时才把 evidence_gap 设为 false。',
   '',
   '只输出一个 JSON 对象，不要任何解释性前后缀，不要 markdown 代码围栏。格式：',
-  '{"passed": boolean, "score": 0-100 的整数, "summary": "一句话结论", "issues": [{"severity": "blocker" | "major" | "minor", "problem": "具体问题", "fix_hint": "该怎么改"}]}',
+  '{"passed": boolean, "score": 0-100 的整数, "summary": "一句话结论", "evidence_gap": boolean, "evidence_needed": ["你要的材料"], "issues": [{"severity": "blocker" | "major" | "minor", "problem": "具体问题", "fix_hint": "该怎么改"}]}',
   '',
   '判定规则：issues 里只要存在 blocker 或 major，passed 必须为 false；全部通过时 issues 为空数组。',
+  'evidence_gap=true 时 issues 仍要写清「缺哪份材料导致无法判定」，并通过时 evidence_gap 必须为 false。',
 ].join('\n')
 
 /**
@@ -142,15 +154,50 @@ function normalizeIncludes(value) {
     if (typeof item !== 'string') continue
     const unified = item.trim().replace(/\\/g, '/')
     if (unified.length === 0 || unified === '.') continue
-    // 绝对路径只去掉末尾斜杠；相对路径两端都去。
+    // 绝对路径只去掉末尾斜杠，但必须留住根标记本身：
+    // 无脑 replace(/\/+$/, '') 会把 "C:/" 削成 "C:"（不再被 isAbsolutePath 认作绝对路径，
+    // 随后被拼到 cwd 下面变成 "D:/work/C:"），把 "/" 削成空串而被整个丢弃 ——
+    // 两种都会让扫描范围静默失效。所以先拆出根标记，再清尾巴。
     const absolute = isAbsolutePath(unified)
-    const cleaned = absolute
-      ? unified.replace(/\/+$/, '')
-      : unified.replace(/^\/+|\/+$/g, '')
+    let cleaned
+    if (absolute) {
+      const { root, rest } = splitAbsoluteRoot(unified)
+      // 残缺 UNC（`//`、`//host`）没有可用的共享根，丢弃而不是猜一个。
+      if (root.length === 0) continue
+      const tail = rest.replace(/^\/+|\/+$/g, '')
+      cleaned = tail.length === 0
+        ? root
+        // 根标记有时自带尾斜杠（`C:/`、`/`），有时没有（UNC 的 `//host/share`），
+        // 不能一律再补一个，否则出现 `C://proj`。
+        : `${root.endsWith('/') ? root : `${root}/`}${tail}`
+    } else {
+      cleaned = unified.replace(/^\/+|\/+$/g, '')
+    }
     if (cleaned.length === 0 || cleaned === '.') continue
     if (!list.includes(cleaned)) list.push(cleaned)
   }
   return list
+}
+
+/**
+ * 把一个绝对路径拆成「根标记 + 其余部分」。
+ *
+ * 只有拆出根，才能既去掉末尾多余斜杠、又不在 `C:/`、`/` 这种根路径上把根一起削掉。
+ * 只做形态判断，不访问文件系统。
+ * @param {string} value 已把反斜杠换成正斜杠的绝对路径。
+ * @returns {{root: string, rest: string}} 根标记与其余部分；root 为空表示残缺 UNC。
+ */
+function splitAbsoluteRoot(value) {
+  const drive = /^([A-Za-z]:)\/*/.exec(value)
+  if (drive !== null) return { root: `${drive[1]}/`, rest: value.slice(drive[0].length) }
+  if (value.startsWith('//')) {
+    const unc = /^(\/\/[^/]+\/[^/]+)\/*/.exec(value)
+    if (unc !== null) return { root: unc[1], rest: value.slice(unc[0].length) }
+    // `//` 或 `//host`：没有共享名，构不成可用的 UNC 根。
+    return { root: '', rest: '' }
+  }
+  if (value.startsWith('/')) return { root: '/', rest: value.slice(1) }
+  return { root: '', rest: value }
 }
 
 /**
@@ -306,6 +353,186 @@ function clip(text, limit) {
 }
 
 /**
+ * 代码的「结构行」：函数/类/接口/导出/路由声明这类「能看出这个文件到底有什么」的行。
+ * 抽骨架时只认这些，避免把中间的业务实现整段吸进来又把预算撑满。
+ */
+const SKELETON_STRONG = new RegExp([
+  '\\b(?:function|class|interface|enum|struct|impl|def|func|fn)\\b',
+  '^\\s*(?:export|import)\\b',
+  '\\b(?:async|public|private|protected|static|override|readonly)\\b',
+  '\\b(?:describe|it|test)\\s*\\(',
+  '^\\s*(?:router|app|server)\\.(?:get|post|put|delete|use)\\b',
+].join('|'), 'm')
+const SKELETON_PATTERN = new RegExp([
+  '^\\s*(?:export|import|from)\\b',
+  '\\b(?:function|class|interface|type|enum|struct|impl|def|func|fn|pub\\s+fn)\\b',
+  '^\\s*(?:const|let|var)\\s+[A-Za-z_$][\\w$]*\\s*[=:]',
+  '^\\s*(?:async\\s+)?[A-Za-z_$][\\w$]*\\s*\\([^)]*\\)\\s*(?::|\\{|=)',
+  '^\\s*(?:public|private|protected|static|readonly)\\s',
+  '^\\s*(?:if|for|while|switch|try|catch|return|throw)\\b',
+  '^\\s*[A-Za-z_$][\\w$.]*\\s*:\\s*(?:string|number|boolean|unknown|any|void|null)\\b',
+  '^\\s*(?:#|//)\\s*@',
+].join('|'), 'm')
+
+/**
+ * 截断源码时保留可核对的骨架。
+ *
+ * 直接头尾截断会把大文件的中间整段藏掉（例如 50KB 的 .vue 组件，核心实现正好在中间），
+ * 审核方只能看到开头 import 和结尾括号，等于没有证据。这里在头尾之外，从被省略的中段
+ * 里抽出声明/导出/受控结构行，标注行号后拼接，让审核方能判断「这个文件里到底有没有实现」。
+ * 抽取分两档：函数/类/导出这类强结构行优先占预算，普通 const/return 填充剩余——
+ * 否则一个上万行的数据文件会把预算全用在 padding 上，真正的实现仍然看不见。
+ * @param {string} text 文件全文。
+ * @param {number} limit 目标字符上限。
+ * @returns {{text: string, elided: boolean, elidedLines: number}} 截断结果。
+ */
+function clipCode(text, limit) {
+  if (typeof text !== 'string') return { text: '', elided: false, elidedLines: 0 }
+  if (text.length <= limit) return { text, elided: false, elidedLines: 0 }
+  const lines = text.split('\n')
+  // 骨架最多占四成预算，剩下的给头与尾；三段都留，任何一端都不是唯一入口。
+  const skeletonBudget = Math.floor(limit * 0.4)
+  const headBudget = Math.floor(limit * 0.38)
+  const tailBudget = limit - skeletonBudget - headBudget
+  const head = text.slice(0, headBudget)
+  const tail = text.slice(-tailBudget)
+  const headLineCount = head.split('\n').length
+  const tailLineCount = tail.split('\n').length
+  const midStart = headLineCount
+  const midEnd = Math.max(midStart, lines.length - tailLineCount)
+  const strongBudget = Math.floor(skeletonBudget * 0.8)
+  const skeleton = []
+  let used = 0
+  let weakUsed = 0
+  const append = (index, line, strong) => {
+    const trimmed = line.replace(/\s+$/, '')
+    if (trimmed.length === 0) return
+    const stamped = `${index + 1}: ${trimmed.slice(0, 240)}`
+    const cost = stamped.length + 1
+    if (strong) {
+      if (used + cost > strongBudget) return
+      used += cost
+    } else {
+      if (used + weakUsed + cost > skeletonBudget) return
+      weakUsed += cost
+    }
+    skeleton.push({ index, line: stamped, strong })
+  }
+  for (let index = midStart; index < midEnd; index += 1) {
+    const line = lines[index]
+    if (line === undefined) continue
+    if (SKELETON_STRONG.test(line)) append(index, line, true)
+  }
+  for (let index = midStart; index < midEnd; index += 1) {
+    const line = lines[index]
+    if (line === undefined) continue
+    if (SKELETON_STRONG.test(line)) continue
+    if (SKELETON_PATTERN.test(line)) append(index, line, false)
+  }
+  // 两档各自按扫描顺序收集，合并后按行号排序，读起来才是文件的真实顺序。
+  skeleton.sort((left, right) => left.index - right.index)
+  const elidedLines = Math.max(0, midEnd - midStart)
+  const parts = [head]
+  parts.push(`\n\n... [中间省略 ${elidedLines} 行；下面是其中 ${skeleton.length} 行声明/导出/结构骨架，行号对应原文件] ...\n`)
+  if (skeleton.length > 0) parts.push(`${skeleton.map((item) => item.line).join('\n')}\n`)
+  parts.push(`... [骨架结束；再接文件末尾 ${tailLineCount} 行] ...\n\n${tail}`)
+  return { text: parts.join(''), elided: true, elidedLines }
+}
+
+/** 这些后缀像文件路径而不是模型名，用来排除 `src/index.js` 这类误匹配。 */
+const FILE_LIKE_SUFFIX = /\.(?:js|mjs|cjs|ts|tsx|jsx|vue|py|md|json|ya?ml|css|scss|html|txt|sh|ps1|go|rs|java|kt|cs|cpp|h|hpp|sql|toml|ini|cfg|lock)$/i
+
+/**
+ * 从人类的一句指示里解析「换执行者」的目标路由。
+ *
+ * 实测中最常见的是「work 换成 yg/gpt-6.1-sol 进行修改」这类自由文本。原先这条指示
+ * 只被塞进 human.notes 显示，路由根本没换，下一轮还是原模型重做——等于没听人的话。
+ * 这里把它解析成真实路由，解析不出就不猜。
+ * @param {string} guidance 人类指示原文。
+ * @param {{allowBare?: boolean}} [options] allowBare=true 表示「只给了路由、没给动词」也算（用于专门的换人提问）。
+ * @returns {{provider: string, model: string}|undefined} 目标路由。
+ */
+function parseRouteSwitch(guidance, options = {}) {
+  const text = typeof guidance === 'string' ? guidance.trim() : ''
+  if (text.length === 0) return undefined
+  const hasSwitchVerb = /换|改成|改到|改用|改用|切换|使用|\buse\b|\bswitch\b|\bchange\b/i.test(text)
+  if (!hasSwitchVerb && options.allowBare !== true) return undefined
+  // 显式写法优先级最高：provider=xx model=yy。
+  const providerEq = /provider\s*[=:：]\s*[`"']?([A-Za-z0-9._-]+)/i.exec(text)
+  const modelEq = /model\s*[=:：]\s*[`"']?([A-Za-z0-9._:/@-]+)/i.exec(text)
+  if (providerEq !== null && modelEq !== null) {
+    const provider = providerEq[1]
+    let model = modelEq[1]
+    if (provider.length > 0 && model.startsWith(`${provider}/`)) model = model.slice(provider.length + 1)
+    if (provider.length > 0 && model.length > 0 && !FILE_LIKE_SUFFIX.test(model)) return { provider, model }
+  }
+  // 简写：provider/model。
+  for (const match of text.matchAll(/([A-Za-z][A-Za-z0-9._-]*)\s*\/\s*([A-Za-z0-9][A-Za-z0-9._:@-]*)/g)) {
+    const provider = match[1]
+    const model = match[2]
+    if (provider.length === 0 || model.length === 0) continue
+    if (FILE_LIKE_SUFFIX.test(model) || FILE_LIKE_SUFFIX.test(provider)) continue
+    return { provider, model }
+  }
+  return undefined
+}
+
+/**
+ * 把这次派活里「应该给审核方看的既有文件」收集起来。
+ *
+ * 顺序即优先级：本轮变更 → 任务/验收标准/上下文点名 → 前几轮产物与备份类文件
+ * → 审核方点名要的材料。后三者都是「指纹里看不到、但判定必须看」的证据。
+ * @param {object} params 参数集合。
+ * @returns {Array<{path: string, reason: string}>} 候选清单。
+ */
+function evidenceTargets(params) {
+  const { delta, history, referenced, scanRoot, requested } = params
+  const targets = []
+  const seen = new Set()
+  const push = (path, reason) => {
+    if (typeof path !== 'string') return
+    const key = path.replace(/\\/g, '/')
+    if (key.length === 0 || seen.has(key)) return
+    seen.add(key)
+    targets.push({ path: key, reason })
+  }
+  for (const entry of requested ?? []) push(entry, 'requested')
+  for (const entry of [...(delta?.changed ?? []), ...(delta?.added ?? [])]) push(entry, 'changed')
+  for (const entry of referenced ?? []) push(entry, 'referenced')
+  // 前几轮改过的文件也要在：审核方常常要看「上一轮说改好的那个文件现在还对不对」。
+  for (const entry of history ?? []) {
+    for (const path of entry?.changed_files ?? []) push(path, 'history')
+    for (const path of entry?.added_files ?? []) push(path, 'history')
+  }
+  void scanRoot
+  return targets
+}
+
+/**
+ * 从任务/验收标准/上下文/审核方诉求里抠出「像文件路径」的标记。
+ *
+ * 审核方说「需要 reviewDataDirectory.ts」时，插件要能把它翻译成工作区里的真实文件，
+ * 否则只能等 worker 下一轮自己贴——那正是「证据不可见却让 worker 重做」的老问题。
+ * 只做形态匹配，是否真实存在由调用方 stat 校验。
+ * @param {string} text 任意文本。
+ * @returns {string[]} 候选路径（去重，按出现顺序）。
+ */
+function extractPathCandidates(text) {
+  if (typeof text !== 'string' || text.length === 0) return []
+  const pattern = /(?:[A-Za-z]:)?[\w@.\-]+(?:[\\/][\w@.\- ]+)*\.[A-Za-z0-9]{1,8}\b/g
+  const seen = []
+  for (const match of text.match(pattern) ?? []) {
+    const cleaned = match.trim().replace(/^[./\\]+/, '').replace(/\\/g, '/')
+    if (cleaned.length === 0 || cleaned.length > 200) continue
+    // 排除明显不是路径的（IP、版本号、纯小数），也排除带空格的 URL 片段。
+    if (/^\d+(?:\.\d+)+$/.test(cleaned)) continue
+    if (/\s{2,}/.test(cleaned)) continue
+    if (!seen.includes(cleaned)) seen.push(cleaned)
+  }
+  return seen
+}
+
+/**
  * 从模型回复里抠出第一个 JSON 对象。容忍 ```json 围栏与前后废话。
  * @param {string} text 模型原始回复。
  * @returns {unknown} 解析结果；失败返回 undefined。
@@ -363,6 +590,8 @@ function normalizeVerdict(parsed, raw) {
       score: null,
       summary: `审核方未按协议返回 JSON，原始回复：${clip(raw, 600)}`,
       issues: [{ severity: 'blocker', problem: '审核输出无法解析', fix_hint: '重做交付物，确保结论可判定' }],
+      evidenceGap: false,
+      evidenceNeeded: [],
     }
   }
   const issues = Array.isArray(parsed.issues)
@@ -377,11 +606,22 @@ function normalizeVerdict(parsed, raw) {
   const blocking = issues.filter((item) => item.severity === 'blocker' || item.severity === 'major')
   // 审核方自相矛盾时以问题清单为准：有 blocker/major 就必须打回。
   const passed = parsed.passed === true && blocking.length === 0
+  // 「材料没给够」与「产物不合格」是两种驳回：前者应该由插件补材料重审，
+  // 不该直接变成 worker 重做一轮。只按审核方显式声明判定，不猜关键词。
+  const evidenceGap = passed !== true && parsed.evidence_gap === true
+  const evidenceNeeded = Array.isArray(parsed.evidence_needed)
+    ? parsed.evidence_needed
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((item) => item.length > 0)
+      .slice(0, 12)
+    : []
   return {
     passed,
     score: typeof parsed.score === 'number' && Number.isFinite(parsed.score) ? parsed.score : null,
     summary: typeof parsed.summary === 'string' ? parsed.summary : '',
     issues,
+    evidenceGap,
+    evidenceNeeded,
   }
 }
 
@@ -687,7 +927,7 @@ async function confirmBeforeStart(params) {
  *   outcome 取值：continue / accept / stop / unavailable / aborted。
  */
 async function escalateToHuman(params) {
-  const { service, task, history, canContinue, parent, signal } = params
+  const { service, task, history, canContinue, parent, signal, workerRouteLabel = '' } = params
   const last = Array.isArray(history) && history.length > 0 ? history[history.length - 1] : undefined
   const issues = Array.isArray(last?.issues) ? last.issues : []
   const options = []
@@ -699,7 +939,7 @@ async function escalateToHuman(params) {
     { label: '别跑了，到此为止', description: '停下来，把已产出的内容和未解决的问题原样交给我。' },
   )
   if (canContinue) {
-    options.push({ label: '换一个执行者再跑', description: '告诉我改成哪个 provider/model，我用新的路由接着重做。' })
+    options.push({ label: '换一个执行者再跑', description: '在下面的「换成哪个执行者」里写 provider/model（如 yg/gpt-6.1-sol），我用新路由接着重做。' })
   }
   const request = {
     questions: [
@@ -713,6 +953,17 @@ async function escalateToHuman(params) {
         ].join('\n\n'),
         options,
       },
+      {
+        // 换执行者必须能拿到目标路由，否则「换一个执行者再跑」只是句口号，
+        // 下一轮还是原模型，等于白问。
+        id: 'relay-route',
+        header: '换成哪个执行者',
+        question: '要换成哪个 provider/model？写在这里就会真的切过去；不换就选下面第一项或留空。',
+        detail: `当前执行者：${workerRouteLabel.length > 0 ? workerRouteLabel : '（未知）'}。写法示例：yg/gpt-6.1-sol 或 provider=yg model=gpt-6.1-sol。`,
+        options: [
+          { label: '不换，沿用当前执行者', description: '忽略这一项，继续用现在的模型重做。' },
+        ],
+      },
     ],
   }
   const result = await askHuman({ service, request, parent, signal })
@@ -720,14 +971,108 @@ async function escalateToHuman(params) {
   if (result.status !== 'answered') return { outcome: 'unavailable', note: result.message === '' ? '没有答话' : result.message, guidance: '' }
 
   const item = answerOf(result.answers, 'relay-escalate')
+  const routeAnswer = answerOf(result.answers, 'relay-route')
+  const routeText = routeAnswer.custom.trim()
   if (item.skipped) return { outcome: 'unavailable', note: '你跳过了这次升级询问', guidance: '' }
-  if (item.custom.trim().length > 0) return { outcome: 'continue', note: '你补充了意见。', guidance: item.custom.trim() }
+  if (item.custom.trim().length > 0) {
+    const custom = item.custom.trim()
+    // 「work 换成 yg/gpt-6.1-sol 进行修改」：既是意见，也是换人指令，两样都要落地。
+    const route = parseRouteSwitch(custom, { allowBare: true }) ?? (routeText.length > 0 ? parseRouteSwitch(routeText, { allowBare: true }) : undefined)
+    return { outcome: 'continue', note: '你补充了意见。', guidance: custom, ...route === undefined ? {} : { route } }
+  }
   const choice = item.selected[0] ?? ''
   if (choice.startsWith('我都改好了')) return { outcome: 'accept', note: '你本人确认接收当前产物。', guidance: '' }
   if (choice.startsWith('别跑了')) return { outcome: 'stop', note: '你选择了到此为止。', guidance: '' }
-  if (choice.startsWith('换一个执行者')) return { outcome: 'stop', note: '你要换执行者，这次先停。', guidance: 'SWITCH' }
-  if (choice.startsWith('继续')) return { outcome: 'continue', note: '你选择了继续重做。', guidance: '' }
+  if (choice.startsWith('换一个执行者')) {
+    const route = routeText.length > 0 ? parseRouteSwitch(routeText, { allowBare: true }) : undefined
+    if (route === undefined) {
+      return {
+        outcome: 'stop',
+        note: '你选择了换执行者，但没给出可用的 provider/model（例如 yg/gpt-6.1-sol），这次先停。',
+        guidance: '',
+      }
+    }
+    return { outcome: 'continue', note: `你要换成 ${route.provider}/${route.model} 重做。`, guidance: '', route }
+  }
+  if (choice.startsWith('继续')) {
+    const route = routeText.length > 0 ? parseRouteSwitch(routeText, { allowBare: true }) : undefined
+    return { outcome: 'continue', note: '你选择了继续重做。', guidance: '', ...route === undefined ? {} : { route } }
+  }
   return { outcome: 'stop', note: '不认识的选择，按停止处理。', guidance: '' }
+}
+
+/**
+ * 把「任务/验收标准/上下文/审核方诉求」里点名的文件，解析成工作区里真实存在的相对路径。
+ *
+ * 只写文件名（`reviewDataDirectory.ts`）时，先按工作目录直接试，再在有限深度内按文件名找；
+ * 找不到就丢弃——不猜、不报错。这样审核方要材料时能立刻拿到，不必等 worker 下一轮重贴。
+ * @param {string} root 工作目录。
+ * @param {string[]} texts 待扫描的文本。
+ * @param {string[]} ignore 扫描时要跳过的目录名。
+ * @param {AbortSignal} [signal] 取消信号。
+ * @param {number} [limit] 最多解析出多少个路径。
+ * @returns {Promise<string[]>} 真实存在的路径（相对 root 的写法，绝对项保持绝对）。
+ */
+async function resolveReferencedPaths(root, texts, ignore, signal, limit = 10) {
+  if (typeof root !== 'string' || root.length === 0) return []
+  const candidates = []
+  for (const text of texts) {
+    for (const candidate of extractPathCandidates(text)) {
+      if (!candidates.includes(candidate)) candidates.push(candidate)
+    }
+  }
+  if (candidates.length === 0) return []
+  const ignoreSet = new Set(Array.isArray(ignore) ? ignore : [])
+  const found = []
+  const searchByName = async (basename) => {
+    // 只按文件名找：深度受限、命中即返回，避免在大型仓库里做全量遍历。
+    const queue = [{ dir: root, depth: 0 }]
+    const matches = []
+    while (queue.length > 0 && matches.length < 3) {
+      signal?.throwIfAborted?.()
+      const { dir, depth } = queue.pop()
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        if (ignoreSet.has(entry.name)) continue
+        const full = join(dir, entry.name.replace(/[\\/]/g, ''))
+        if (entry.isFile() && entry.name === basename) {
+          matches.push(relative(root, full).replace(/\\/g, '/'))
+          if (matches.length >= 3) break
+        } else if (entry.isDirectory() && depth < 4) {
+          queue.push({ dir: full, depth: depth + 1 })
+        }
+      }
+    }
+    return matches
+  }
+  for (const candidate of candidates) {
+    if (found.length >= limit) break
+    signal?.throwIfAborted?.()
+    const absolute = isAbsolutePath(candidate.replace(/\\/g, '/'))
+    const direct = absolute ? candidate : join(root, candidate)
+    try {
+      const info = await stat(direct)
+      if (info.isFile()) {
+        const entry = absolute ? candidate.replace(/\\/g, '/') : relative(root, direct).replace(/\\/g, '/')
+        if (!found.includes(entry)) found.push(entry)
+        continue
+      }
+    } catch {
+      // 直接路径不存在：下面按文件名再找一次。
+    }
+    const basename = candidate.replace(/\\/g, '/').split('/').pop() ?? ''
+    if (basename.length === 0 || basename.length > 120) continue
+    for (const match of await searchByName(basename)) {
+      if (found.length >= limit) break
+      if (!found.includes(match)) found.push(match)
+    }
+  }
+  return found
 }
 
 /**
@@ -736,15 +1081,20 @@ async function escalateToHuman(params) {
  * @param {number} round 当前轮次（从 1 开始）。
  * @param {string} previous 上一轮交付物文本。
  * @param {Array<object>} issues 上一轮被驳回的问题清单。
+ * @param {string[]} [humanGuidance] 人类在升级节点给出的直接指示（必须真的送到 worker 手里）。
  * @returns {string} 用户消息正文。
  */
-function workerUserMessage(input, round, previous, issues) {
+function workerUserMessage(input, round, previous, issues, humanGuidance = []) {
   const sections = []
+  const guidanceBlock = Array.isArray(humanGuidance) && humanGuidance.length > 0
+    ? `<人工指示>\n以下是你必须优先执行的直接指示，来自任务发起人本人，优先级高于审核意见：\n${humanGuidance.map((line, index) => `${index + 1}. ${line}`).join('\n')}\n</人工指示>`
+    : ''
   if (round === 1) {
     sections.push(`<任务>\n${input.task}\n</任务>`)
     if (input.acceptance) sections.push(`<验收标准>\n${input.acceptance}\n</验收标准>`)
     if (input.context) sections.push(`<补充上下文>\n${input.context}\n</补充上下文>`)
     if (input.cwd) sections.push(`<工作目录>\n${input.cwd}\n</工作目录>\n所有文件操作都在这个目录下进行；它与当前会话所在目录不同，以这里为准。`)
+    if (guidanceBlock) sections.push(guidanceBlock)
   } else {    sections.push(
       `这是第 ${round} 轮。你上一轮的交付物被独立审核驳回，请只修被指出的问题，已经通过的部分不要推倒重来。`,
       `<任务>\n${input.task}\n</任务>`,
@@ -752,6 +1102,7 @@ function workerUserMessage(input, round, previous, issues) {
     if (input.acceptance) sections.push(`<验收标准>\n${input.acceptance}\n</验收标准>`)
     if (input.context) sections.push(`<补充上下文>\n${input.context}\n</补充上下文>`)
     if (input.cwd) sections.push(`<工作目录>\n${input.cwd}\n</工作目录>\n所有文件操作都在这个目录下进行；它与当前会话所在目录不同，以这里为准。`)
+    if (guidanceBlock) sections.push(guidanceBlock)
     sections.push(`<上一轮交付报告>\n${clip(previous, 6000)}\n</上一轮交付报告>`)
     sections.push(`<审核驳回意见>\n${renderIssues(issues)}\n</审核驳回意见>`)
     sections.push('现在动手修正，完成后同样给出报告。')
@@ -765,13 +1116,17 @@ function workerUserMessage(input, round, previous, issues) {
  * @returns {string} 待审核的 JSON 文本。
  */
 function reviewerPayload(params) {
-  const { input, round, attempt, delta, scanEnabled, truncated, previousIssues, scanScope, fileEvidence } = params
+  const { input, round, attempt, delta, scanEnabled, truncated, previousIssues, scanScope, fileEvidence, evidenceRound } = params
+  const evidenceItems = Array.isArray(fileEvidence) ? fileEvidence : []
+  const readable = evidenceItems.filter((item) => item?.status === 'ok')
   return JSON.stringify({
     task: input.task,
     acceptance_criteria: input.acceptance || '（未提供，请按任务本身判断完成度）',
     context: input.context || undefined,
     working_directory: input.cwd || undefined,
     round,
+    // 补证据重审时要说清「这是第几次补材料」，否则审核方会以为自己看的是同一份东西。
+    evidence_round: evidenceRound ?? 0,
     workspace_evidence: scanEnabled
       ? {
         note: scanScope.length > 0
@@ -785,80 +1140,123 @@ function reviewerPayload(params) {
         change_count: delta.total,
         no_change: delta.total === 0,
       }
-      : { note: '本次未启用工作区指纹比对。' },
-    // 改动文件的实际内容：审核方据此直接核对实现，不必只凭 worker 自述。
-    changed_file_contents: fileEvidence && fileEvidence.length > 0
+      : {
+        note: '本次未启用工作区指纹比对，因此没有「哪些文件变了」的清单。'
+          + '下面的 changed_file_contents 是按任务、验收标准与补充上下文里点名的文件（以及本轮 worker 实际写到的文件）直接从磁盘读出的内容，'
+          + '同样可以直接核对，不要因为缺少指纹就判「无证据」。',
+        change_count: null,
+        no_change: false,
+      },
+    // 文件的实际内容：审核方据此直接核对实现，不必只凭 worker 自述。
+    changed_file_contents: readable.length > 0
       ? {
-        note: '下面是从磁盘直接读出的本轮改动文件内容（每个文件已截断；binary / too_large 表示未读正文）。'
-          + '这些内容优先于 worker 自述：自述与代码不一致时以代码为准。',
-        files: fileEvidence,
+        note: '下面是从磁盘直接读出的文件内容（大文件已按「头 + 中段声明骨架 + 尾」截断，truncated=true 表示省略了中间实现）。'
+          + 'reason 说明为什么给你这份文件：changed=本轮指纹变更，added=本轮新增，referenced=任务/验收标准/上下文里点名，'
+          + 'history=前几轮改过，requested=你上一轮点名要的材料。'
+          + '这些内容优先于 worker 自述：自述与代码不一致时以代码为准。'
+          + '如果你要的证据仍然不在这里，把 evidence_gap 设为 true 并在 evidence_needed 里写出确切路径。',
+        files: evidenceItems,
       }
-      : { note: '本轮没有可读取的改动文件正文。' },
+      : {
+        note: evidenceItems.length > 0
+          ? '本轮没有读到任何可核对的正文，逐项状态见 files。'
+          : '本轮没有可读取的文件正文（未启用指纹且任务里没有点名文件）。',
+        files: evidenceItems,
+      },
     previous_rejection: previousIssues.length > 0 ? previousIssues : undefined,
     worker_report: attempt,
   }, null, 2)
 }
 
 /**
- * 读取本轮改动文件的实际内容，作为审核方的直接证据。
+ * 读取给审核方核对的文件正文。
  *
- * 只读文本类文件；二进制、超大文件、读不到的只记录状态，不中断审核。
- * 这样审核方可以真正核对「代码改成了什么」，而不是只看到文件名与大小。
+ * 证据范围不再只等于「本轮指纹变更的文件」：那会让审核方在两种常见情形下变成瞎子——
+ *   · 任务要求核对的是既有文件（指纹没变，但它们才是判定依据）；
+ *   · 关掉指纹比对（verify_workspace:false）时变更清单恒为空，所有正文都没了。
+ * 所以候选来自三处并按可信度排序：本轮变更 → 任务/验收标准/上下文点名 → 历史轮次产物
+ * → 审核方点名要的材料。存在性由 stat 校验，读不到就如实记状态，不中断审核。
  * @param {string} root 工作目录。
  * @param {{added: string[], changed: string[]}} delta 本轮变更摘要。
  * @param {AbortSignal} [signal] 取消信号。
+ * @param {{targets?: Array<{path: string, reason: string}>, perFile?: number, total?: number}} [options]
+ *   额外候选、单文件与总预算覆盖。
  * @returns {Promise<Array<object>>} 逐文件证据。
  */
-async function collectFileEvidence(root, delta, signal) {
+async function collectFileEvidence(root, delta, signal, options = {}) {
+  const perFile = typeof options.perFile === 'number' && options.perFile > 0 ? options.perFile : EVIDENCE_PER_FILE
+  const total = typeof options.total === 'number' && options.total > 0 ? options.total : EVIDENCE_TOTAL
   const candidates = []
-  for (const entry of [...delta.changed, ...delta.added]) {
-    if (!candidates.includes(entry)) candidates.push(entry)
-    if (candidates.length >= EVIDENCE_MAX_FILES) break
+  const pushCandidate = (path, reason) => {
+    if (typeof path !== 'string' || path.length === 0) return
+    const normalized = path.replace(/\\/g, '/')
+    if (candidates.some((item) => item.path === normalized)) return
+    candidates.push({ path: normalized, reason })
   }
+  // 审核方点名要的材料排最前：它是「为什么这次要重审」的直接原因。
+  for (const target of Array.isArray(options.targets) ? options.targets : []) {
+    pushCandidate(target?.path, target?.reason ?? 'requested')
+  }
+  for (const entry of [...(delta?.changed ?? [])]) pushCandidate(entry, 'changed')
+  for (const entry of [...(delta?.added ?? [])]) pushCandidate(entry, 'added')
+  for (const entry of [...(delta?.removed ?? [])]) pushCandidate(entry, 'removed')
+
   const evidence = []
-  let budget = EVIDENCE_TOTAL
-  for (const relativePath of candidates) {
-    signal?.throwIfAborted?.()
-    if (budget <= 0) {
-      evidence.push({ path: relativePath, status: 'skipped_budget' })
+  let budget = total
+  for (const candidate of candidates) {
+    if (evidence.length >= EVIDENCE_MAX_FILES) {
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'skipped_count' })
       continue
     }
-    const full = join(root, relativePath)
+    signal?.throwIfAborted?.()
+    if (budget <= 0) {
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'skipped_budget' })
+      continue
+    }
+    // delta 的 key 可能已经是绝对路径（scope 用绝对路径时，前缀就是那个绝对项），
+    // 此时 `join(root, key)` 会拼成 `root/delta_key` 这种不存在的路径，证据全部读不到。
+    // 统一交给 resolveScanPath：绝对路径原样用，相对路径才拼 root。
+    const full = resolveScanPath(root, candidate.path)
     let info
     try {
       info = await stat(full)
     } catch {
-      evidence.push({ path: relativePath, status: 'unreadable' })
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'unreadable' })
       continue
     }
     if (!info.isFile()) {
-      evidence.push({ path: relativePath, status: 'not_a_file' })
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'not_a_file' })
       continue
     }
     if (info.size > EVIDENCE_MAX_BYTES) {
-      evidence.push({ path: relativePath, status: 'too_large', bytes: info.size })
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'too_large', bytes: info.size })
       continue
     }
     let text
     try {
       text = await readFile(full, 'utf8')
     } catch {
-      evidence.push({ path: relativePath, status: 'unreadable' })
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'unreadable' })
       continue
     }
     // 含 NUL 的按二进制处理：读成文本会变乱码，进审核上下文没有意义。
     if (text.includes('\u0000')) {
-      evidence.push({ path: relativePath, status: 'binary', bytes: info.size })
+      evidence.push({ path: candidate.path, reason: candidate.reason, status: 'binary', bytes: info.size })
       continue
     }
-    const limit = Math.min(EVIDENCE_PER_FILE, budget)
-    const clipped = text.length > limit
+    const limit = Math.min(perFile, budget)
+    const clipped = clipCode(text, limit)
     evidence.push({
-      path: relativePath,
+      path: candidate.path,
+      reason: candidate.reason,
       status: 'ok',
       bytes: info.size,
-      truncated: clipped,
-      content: clip(text, limit),
+      lines: text.length === 0 ? 0 : text.split('\n').length,
+      // 原文件本身是否已经读全（审核方据此判断自己看到的是不是完整文件）。
+      complete: clipped.elided === false,
+      truncated: clipped.elided,
+      ...clipped.elided ? { elided_lines: clipped.elidedLines } : {},
+      content: clipped.text,
     })
     budget -= Math.min(text.length, limit)
   }
@@ -1001,7 +1399,7 @@ export function apply(ctx, rawConfig) {
    * @returns {Promise<{text: string, stopReason: string, diagnostic: string, childId: string}>} 交付物。
    */
   async function runWorker(params) {
-    const { prompt, route, parent, signal, round } = params
+    const { prompt, route, parent, signal, round, cwd } = params
     const agentOptions = {
       provider: route.provider,
       model: route.model,
@@ -1017,6 +1415,12 @@ export function apply(ctx, rawConfig) {
         prompt: [{ type: 'text', text: prompt }],
         parent,
         agentOptions,
+        // 子代理的工作目录必须显式传给 startActivation：不传时官方实现会退回
+        // `workingDirectory.ensure(parent)`，即沿用会话目录 —— 于是任务要改的
+        // 项目在别的目录时，worker 在会话目录里干活，而指纹比对与证据读取都看
+        // workspace，两边对不上，审核方只看到「零改动」。
+        // 官方 SubagentStartRequest 支持 cwd?:string，绝对路径直接生效。
+        ...cwd ? { cwd } : {},
         // 执行者不再往下派活：审核环是工具自己的职责，不是子代理的。
         maxDepth: childDepthCap(parent),
         signal,
@@ -1115,7 +1519,8 @@ export function apply(ctx, rawConfig) {
       },
       verify_workspace: {
         type: 'boolean',
-        description: '是否对工作目录做改动指纹比对，默认开启。纯咨询类任务可以关掉。',
+        description: '是否对工作目录做改动指纹比对，默认开启。纯咨询类、或只核对既有文件的任务可以关掉；'
+          + '关掉只是没有「哪些文件变了」的清单，审核方仍会收到任务里点名文件的实际内容。',
       },
       scope: {
         type: 'array',
@@ -1177,6 +1582,10 @@ export function apply(ctx, rawConfig) {
             worker_route: { type: 'string', description: '本轮执行者路由 provider/model。' },
             reviewer_route: { type: 'string', description: '本轮审核方路由 provider/model。' },
             worker_report: { type: 'string', description: '本轮执行者交回的完整报告。' },
+            evidence_round: {
+              type: 'integer',
+              description: '审核方说材料不够后，插件补材料重审了几次（不消耗执行轮次）。0 表示一次补审都没有。',
+            },
           },
           required: ['round', 'worker_stop', 'passed', 'summary', 'issues', 'change_count'],
           additionalProperties: false,
@@ -1195,6 +1604,16 @@ export function apply(ctx, rawConfig) {
           roadmap: { type: 'array', items: { type: 'string' }, description: '两个人机节点分别走到哪了。' },
           notes: { type: 'array', items: { type: 'string' }, description: '人说过的话与选择。' },
           acceptanceFinal: { type: 'string', description: '最终交给审核方的验收标准（可能被你在确认清单里改写）。' },
+          routeSwitches: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '升级时你要求换执行者的记录；每一项都表示真的切换了路由，而不是只记下来。',
+          },
+          guidance: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '你在升级节点给出的直接指示，已逐条注入下一轮执行者的提示词。',
+          },
         },
       },
     },
@@ -1247,6 +1666,9 @@ export function apply(ctx, rawConfig) {
           const mark = entry.passed ? '通过' : '驳回'
           const score = typeof entry.score === 'number' ? ` ${entry.score}分` : ''
           lines.push(`\n— 第 ${entry.round} 轮：${mark}${score}（工作区变更 ${entry.change_count ?? 0} 个文件）`)
+          if (typeof entry.evidence_round === 'number' && entry.evidence_round > 0) {
+            lines.push(`  补证重审：${entry.evidence_round} 次（审核方要材料，插件补完再判，未额外消耗执行轮次）`)
+          }
           if (entry.summary) lines.push(`  结论：${entry.summary}`)
           if (Array.isArray(entry.issues) && entry.issues.length > 0) {
             for (const issue of entry.issues) {
@@ -1308,6 +1730,7 @@ export function apply(ctx, rawConfig) {
               files: files.slice(0, 60),
               workerRoute: typeof entry?.worker_route === 'string' ? entry.worker_route : '',
               reviewerRoute: typeof entry?.reviewer_route === 'string' ? entry.reviewer_route : '',
+              evidenceRound: typeof entry?.evidence_round === 'number' ? entry.evidence_round : 0,
               report: clip(typeof entry?.worker_report === 'string' ? entry.worker_report : '', 3000),
             }
           }),
@@ -1341,7 +1764,8 @@ export function apply(ctx, rawConfig) {
       const scanScope = normalizeIncludes(scanArgs.length > 0 ? scanArgs : config.workspaceScan.include)
       const scanOptions = { ...config.workspaceScan, include: scanScope }
 
-      const workerRoute = resolveRoute(args?.worker, config.worker, parent)
+      // worker 路由可以被人在升级节点改掉（「换成 yg/gpt-6.1-sol」），所以用 let。
+      let workerRoute = resolveRoute(args?.worker, config.worker, parent)
       const reviewerRoute = resolveRoute(args?.reviewer, config.reviewer, parent)
       await assertRoute(workerRoute, signal, 'worker')
       await assertRoute(reviewerRoute, signal, 'reviewer')
@@ -1377,8 +1801,10 @@ export function apply(ctx, rawConfig) {
       }
 
       const input = { task, acceptance, context: contextText, cwd }
-      const workerRouteLabel = `${workerRoute.provider}/${workerRoute.model}`
+      let workerRouteLabel = `${workerRoute.provider}/${workerRoute.model}`
       const reviewerRouteLabel = `${reviewerRoute.provider}/${reviewerRoute.model}`
+      // 换过人没有：结果里要如实反映最终生效的执行者，而不是出发时那个。
+      const routeSwitches = []
       // 路由里 model 误带 provider 前缀时，resolveRoute 已自动剥掉；这里如实告诉用户改过。
       const prefixNotes = []
       if (workerRoute.modelPrefixFixed) {
@@ -1473,6 +1899,16 @@ export function apply(ctx, rawConfig) {
       }
       let humanDecisions = 0
       let lastHumanNote = ''
+      // 人类在升级节点给出的直接指示必须真的进到下一轮 worker 提示词里：
+      // 只写进 human.notes 是「显示了但没执行」，这正是之前踩过的坑。
+      const humanGuidance = []
+      // 任务/验收标准/上下文里点名的文件：指纹里看不到，但往往正是审核判定依据。
+      const referencedPaths = await resolveReferencedPaths(
+        cwd,
+        [task, acceptanceFinal, contextText],
+        config.workspaceScan.ignore,
+        signal,
+      )
 
       const baseline = scanEnabled && cwd
         ? await snapshotWorkspace(cwd, scanOptions, signal)
@@ -1490,8 +1926,10 @@ export function apply(ctx, rawConfig) {
       for (let round = 1; round <= maxRounds; round += 1) {
         signal?.throwIfAborted?.()
 
-        const prompt = `${workerSystemPrompt()}\n\n${workerUserMessage(input, round, previousAttempt, previousIssues)}`
-        const worker = await runWorker({ prompt, route: workerRoute, parent, signal, round })
+        const prompt = `${workerSystemPrompt()}\n\n${workerUserMessage(input, round, previousAttempt, previousIssues, humanGuidance)}`
+        // 每轮都把解析后的 cwd 传下去：workspace 覆盖在轮次之间不能丢，
+        // 否则第 2 轮（返修轮）worker 会退回会话目录，改动落到别处。
+        const worker = await runWorker({ prompt, route: workerRoute, parent, signal, round, cwd })
 
         // 指纹比对用「上一轮结束」作为基准，只看本轮真实改动。
         let delta = { added: [], removed: [], changed: [], total: 0 }
@@ -1523,12 +1961,20 @@ export function apply(ctx, rawConfig) {
             issues: [{ severity: 'blocker', problem: '执行者没有产出可审核的报告', fix_hint: '完成任务并给出改动与验证说明' }],
           }
         } else {
-          // 把本轮改动文件的实际内容读出来交给审核方：否则它只能看到文件名与大小，
-          // 遇到「源码是否正确」这类验收标准在物理上无法核实，只能按规则驳回。
-          const fileEvidence = scanEnabled && cwd
-            ? await collectFileEvidence(cwd, delta, signal)
+          // 证据不再只取「本轮指纹变更」：任务点名的既有文件、前几轮产物同样要进来。
+          // 否则关掉指纹比对（verify_workspace:false）或任务本来就不改文件时，
+          // 审核方完全看不到正文，只能以「没提供源码」驳回——那是证据管道的问题，不是产物的问题。
+          const targetsFor = (requested) => evidenceTargets({
+            delta,
+            history,
+            referenced: referencedPaths,
+            requested,
+          })
+          let evidenceRound = 0
+          let fileEvidence = cwd
+            ? await collectFileEvidence(cwd, delta, signal, { targets: targetsFor([]) })
             : []
-          const payload = reviewerPayload({
+          const payloadFor = () => reviewerPayload({
             input,
             round,
             attempt: clip(worker.text, 12000),
@@ -1538,8 +1984,58 @@ export function apply(ctx, rawConfig) {
             previousIssues,
             scanScope,
             fileEvidence,
+            evidenceRound,
           })
-          verdict = (await runReviewer({ payload, route: reviewerRoute, signal })).verdict
+          let verdictDraft = (await runReviewer({ payload: payloadFor(), route: reviewerRoute, signal })).verdict
+          // 审核方说「材料没给够」时先把材料补给它重审，而不是直接让 worker 重做一轮。
+          // 这是「证据不可见」与「产物不合格」的分流点，补证据不消耗 worker 轮次。
+          while (!verdictDraft.passed && verdictDraft.evidenceGap && evidenceRound < EVIDENCE_RETRY_LIMIT) {
+            const wanted = await resolveReferencedPaths(
+              cwd,
+              verdictDraft.evidenceNeeded,
+              config.workspaceScan.ignore,
+              signal,
+              12,
+            )
+            const wantedList = wanted.length > 0 ? wanted : verdictDraft.evidenceNeeded
+            const expanded = cwd
+              ? await collectFileEvidence(cwd, delta, signal, {
+                targets: targetsFor(wantedList),
+                perFile: EVIDENCE_PER_FILE_EXPANDED,
+                total: EVIDENCE_TOTAL_EXPANDED,
+              })
+              : []
+            // 只有真的多拿到东西才值得再问一次审核方，否则就是空转。
+            const gained = expanded.filter((item) => item.status === 'ok'
+              && !fileEvidence.some((old) => old.status === 'ok' && old.path === item.path))
+            const deepened = expanded.filter((item) => {
+              if (item.status !== 'ok') return false
+              const old = fileEvidence.find((entry) => entry.path === item.path && entry.status === 'ok')
+              return old !== undefined && (item.content?.length ?? 0) > (old.content?.length ?? 0)
+            })
+            if (gained.length === 0 && deepened.length === 0) break
+            evidenceRound += 1
+            fileEvidence = expanded
+            log?.info?.(`relay 第 ${round} 轮：按审核方要求补充 ${gained.length} 份材料后重审（第 ${evidenceRound} 次）`)
+            verdictDraft = (await runReviewer({ payload: payloadFor(), route: reviewerRoute, signal })).verdict
+          }
+          // 补完材料仍然缺：把「读不到」如实变成给 worker 的具体要求，而不是含糊地让他重做。
+          if (!verdictDraft.passed && verdictDraft.evidenceGap) {
+            const missing = verdictDraft.evidenceNeeded.length > 0
+              ? verdictDraft.evidenceNeeded.join('、')
+              : '审核方未列出具体材料'
+            verdictDraft = {
+              ...verdictDraft,
+              issues: [...verdictDraft.issues, {
+                severity: 'major',
+                problem: `审核方要的材料不在工作区里，或插件读不到：${missing}`,
+                fix_hint: '下一轮把这份文件的内容、或对应的命令与原始输出直接贴进交付报告，并给出它相对工作目录的确切路径。',
+              }],
+            }
+          }
+          verdict = verdictDraft
+          verdict.evidenceRound = evidenceRound
+          verdict.evidenceFiles = fileEvidence.length
         }
 
         history.push({
@@ -1558,6 +2054,7 @@ export function apply(ctx, rawConfig) {
           worker_route: workerRouteLabel,
           reviewer_route: reviewerRouteLabel,
           worker_report: clip(worker.text, 4000),
+          ...verdict.evidenceRound ? { evidence_round: verdict.evidenceRound } : {},
         })
 
         log?.info?.(`relay 第 ${round} 轮：${verdict.passed ? '通过' : '驳回'}，变更 ${delta.total} 个文件`)
@@ -1603,6 +2100,7 @@ export function apply(ctx, rawConfig) {
           canContinue: round < maxRounds,
           parent,
           signal,
+          workerRouteLabel,
         })
         humanDecisions += 1
         if (decision.note.length > 0) lastHumanNote = decision.note
@@ -1615,8 +2113,31 @@ export function apply(ctx, rawConfig) {
           break
         }
         if (decision.outcome === 'continue') {
-          human.notes = [...human.notes, `第 ${round} 轮驳回后你选择了继续${decision.guidance ? `：${clip(decision.guidance, 300)}` : ''}`]
-          if (decision.guidance.length > 0) human.notes = [...human.notes].slice(-6)
+          if (decision.guidance.length > 0) {
+            human.notes = [...human.notes, `第 ${round} 轮驳回后你选择了继续：${clip(decision.guidance, 300)}`]
+            // 指示必须真的进到下一轮 worker 手里，不能只显示在结果里。
+            humanGuidance.push(decision.guidance)
+          } else {
+            human.notes = [...human.notes, `第 ${round} 轮驳回后你选择了继续重做。`]
+          }
+          // 人也可能把「换执行者」写在意见里（「换成 yg/gpt-6.1-sol」）：
+          // 解析出路由就真换，解析不出就明确说没换，不留「以为换了」的错觉。
+          const switchTo = decision.route ?? parseRouteSwitch(decision.guidance)
+          if (switchTo !== undefined) {
+            const previousLabel = workerRouteLabel
+            const candidate = { provider: switchTo.provider, model: switchTo.model, reasoningEffort: '' }
+            try {
+              await assertRoute(candidate, signal, 'worker')
+              workerRoute = candidate
+              workerRouteLabel = `${candidate.provider}/${candidate.model}`
+              routeSwitches.push(`第 ${round} 轮被驳回后按你的指示把执行者从 ${previousLabel} 换成 ${workerRouteLabel}。`)
+              human.notes = [...human.notes, routeSwitches[routeSwitches.length - 1]]
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error)
+              human.notes = [...human.notes, `第 ${round} 轮你要求换到 ${switchTo.provider}/${switchTo.model}，但该路由不可用，仍用 ${previousLabel}：${clip(detail, 200)}`]
+            }
+          }
+          human.notes = human.notes.slice(-8)
           rejectedInARow = 0
           continue
         }
@@ -1649,6 +2170,8 @@ export function apply(ctx, rawConfig) {
           ...human,
           decisions: humanDecisions,
           acceptanceFinal,
+          ...routeSwitches.length > 0 ? { routeSwitches } : {},
+          ...humanGuidance.length > 0 ? { guidance: humanGuidance.map((line) => clip(line, 300)) } : {},
         },
       }
     },

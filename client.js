@@ -290,9 +290,10 @@ window.__ModuleLoader__.load({
       const files = Array.isArray(row.files) ? row.files : []
       const workerRoute = str(row.workerRoute)
       const reviewerRoute = str(row.reviewerRoute)
+      const evidenceRound = num(row.evidenceRound) || 0
       const report = str(row.report)
       const { expanded, toggle } = useOpenState(props)
-      const expandable = issues.length > 0 || files.length > 0 || report.length > 0
+      const expandable = issues.length > 0 || files.length > 0 || report.length > 0 || evidenceRound > 0
 
       const head = h(
         'button',
@@ -358,6 +359,9 @@ window.__ModuleLoader__.load({
                 : null,
               reviewerRoute.length > 0
                 ? h(Badge, { color: C.warn, borderColor: C.border }, `审核 ${reviewerRoute}`)
+                : null,
+              evidenceRound > 0
+                ? h(Badge, { color: C.warn, borderColor: C.border }, `补证重审 ${evidenceRound} 次`)
                 : null,
             )
             : null,

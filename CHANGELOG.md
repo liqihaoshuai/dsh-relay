@@ -1,5 +1,114 @@
 # Changelog
 
+## 0.9.0 — 2026-12-12
+
+这一版只修一件根因：**审核方看不到它该看的东西，于是把「材料没给够」当成「产物不合格」，
+让 worker 反复重做。** 六处证据管道缺陷一起收口，另外补上「人的指示只被显示、没被真的执行」。
+
+### 修复
+
+- **大文件中间整段被吞。** 单文件上限 6000 字符且用头 70% + 尾 25% 的 `clip`，
+  50KB 的组件（如 `ModulePlan.vue`）审核方只看到开头 import 和结尾括号，核心实现
+  正好落在被省略的中间。现在改用 `clipCode`：头 + **中段声明/导出/结构骨架（带原文件行号）**
+  + 尾，单文件上限提到 9000；并且分两档抽骨架 —— 函数/类/导出这类强结构行优先占预算，
+  普通 `const/return` 填充剩余，否则上万行的数据文件会把预算全用在 padding 上。
+  证据里新增 `complete` / `truncated` / `elided_lines`，审核方能明确知道自己看到的是不是全文。
+
+- **证据只等于「本轮指纹变更」，而且关掉指纹就一条不剩。** 原来
+  `const fileEvidence = scanEnabled && cwd ? collectFileEvidence(...) : []`，
+  于是 `verify_workspace: false` 或「任务本身不改文件、只核对既有实现」时，
+  `changed_file_contents` 恒为空，审核方只能以「没提供源码」驳回。
+  现在证据候选来自四处并按可信度排序：审核方点名要的材料 → 本轮变更 → 任务/验收标准/
+  上下文里点名的文件（`reason: "referenced"`，按文件名在工作区内有限深度回查）→ 前几轮产物
+  （`reason: "history"`）。指纹关闭时 `workspace_evidence.change_count` 给 `null` 而不是伪报 `0`，
+  并在 note 里说明「没有变更清单，但正文照样可直接核对」。
+
+- **证据不足被当成产物缺陷，直接变成 worker 重做。** 审核协议新增
+  `evidence_gap` / `evidence_needed` 两个字段：审核方「看不到判定所需的材料」时必须显式声明，
+  而不是混在 `issues` 里。插件收到后先按点名清单补读取证、**用同一份 worker 报告重审**，
+  最多 2 次且不消耗执行轮次（`history[].evidence_round` 记录补审次数，卡片上显示「补证重审 N 次」）；
+  只有真的多拿到内容才值得再问，否则立即停止，不空转。补完仍缺时，把「插件读不到这份材料」
+  写成一条明确的 major 问题交给 worker，要求它下一轮把文件内容或命令原始输出贴进报告。
+
+- **人工指示只进了 `human.notes`，没有被执行。** 升级节点上用户写「work 换成 yg/gpt-6.1-sol
+  进行修改」，此前只是把这句话记进备注，下一轮还是原模型。现在：
+  - 升级问卷新增「换成哪个执行者」一问（可写 `yg/gpt-6.1-sol` 或 `provider=yg model=gpt-6.1-sol`）；
+  - `parseRouteSwitch` 从自由文本里解析目标路由，先 `assertRoute` 校验再真正切换，
+    `worker_route` 与每轮 `history[].worker_route` 反映最终生效的执行者；
+  - 路由不可用时如实说明「没换成」并留在原执行者，不静默假装；
+  - 指示原文以 `<人工指示>` 段落注入下一轮 worker 提示词（此前根本到不了 worker 手里）。
+
+- **`human.notes` 被无条件裁剪。** 原来每次继续都 `slice(-6)`，多轮之后早期的关键决策
+  会被悄悄丢掉。现在裁到最近 8 条，且换人记录单独存在 `human.routeSwitches` 里，不会丢。
+
+### 新增
+
+- 输出新增 `human.routeSwitches`、`human.guidance`、`history[].evidence_round`，
+  卡片对应显示「补证重审 N 次」。
+- `verify_workspace` 的说明改为「关掉只是没有变更清单，正文仍会交给审核方」。
+
+### 测试
+
+- 新增 `test/smoke-evidence-gap.mjs`（4 个场景，全部走真实 `execute` + mock 子代理/审核方）：
+  1. 审核方要一份「既没被任务点名、也没被改动」的文件 → 插件补读后重审，
+     `workerCalls` 仍为 1，第二份载荷里该文件 `reason: "requested"`；
+  2. `verify_workspace: false` 时任务点名文件的正文仍到审核方手里，`change_count === null`；
+  3. 人写「换成 other/strong-model」→ 第二轮 `agentOptions` 真的变了、
+     `worker_route` 变了、`<人工指示>` 出现在 worker 提示词里；
+  4. 换成不存在的路由 → 留在原执行者、`routeSwitches` 不出现、备注里明确说「不可用」。
+- `test/smoke-evidence.mjs` 补三组断言：`reason` / `complete` 字段、
+  关掉指纹时证据仍可见、**大文件中段的骨架行必须出现在证据里**（防止退回「头尾截断」）。
+
+## 0.8.1 — 2026-12-11
+
+0.8.0 的 `workspace` 参数只修了一半：解析出的目录进了指纹比对，却没送到执行者手上，
+绝对路径 `scope` 形成的绝对 delta key 也在读证据时被重复拼了一次 root。本版把这两处补齐。
+
+### 修复
+
+- **`workspace` 解析出的 cwd 没有传给执行子代理。** `execute` 里算出了 `cwd`
+  （`workspace` 覆盖或会话目录），也用它做了指纹比对与证据读取，但 `runWorker`
+  既没接收也没传递，`ctx.subagents.startActivation(...)` 里没有 `cwd`。官方实现
+  在不传 `cwd` 时会退回 `workingDirectory.ensure(parent)`，也就是**沿用会话目录** ——
+  于是任务要改的项目在别处时，worker 在会话目录里干活，指纹却在项目目录里比对，
+  两边对不上，审核方看到的仍是「零改动」。0.8.0 的测试用 mock 直接往项目目录写文件，
+  恰好绕过了这条链路，所以没被发现。
+  现在 `cwd` 由 `execute` 每轮传给 `runWorker`，再传给
+  `ctx.subagents.startActivation({ cwd, ... })`（官方 `SubagentStartRequest` 支持
+  `cwd?: string`，绝对路径直接生效）。返修轮同样保持 `cwd`，不会退回会话目录。
+
+- **`collectFileEvidence` 对绝对 delta path 重复拼接 root。** 原来是
+  `const full = join(root, relativePath)`。`scope` 用绝对路径时，指纹 key 的前缀
+  就是那个绝对项（`D:/proj/backend/x.py`），再 `join(root, key)` 会得到
+  `D:/proj/D:/proj/backend/x.py` 这种不存在的路径，证据全部变成 `unreadable` ——
+  审核方再次只看到文件名、看不到正文。现在复用 `resolveScanPath`：绝对路径原样读、
+  相对路径才拼 `root`，两种 key 都能读到正文。
+
+- **`normalizeIncludes` 丢根：`/` 与 `C:/` 被削掉。** 原实现对绝对路径只做
+  `replace(/\/+$/, '')`，把 `"C:/"` 削成 `"C:"`（不再被认作绝对路径，随后被拼到
+  cwd 下面变成 `D:/work/C:`），把 `"/"` 削成空串后**整个丢弃**（范围项直接消失，
+  静默变成「不限范围」）。现在先拆出根标记再清尾巴：盘符根、POSIX 根、UNC 根都保留，
+  残缺 UNC（`//`、`//host`）丢弃而不猜。相对路径行为不变。
+
+### 测试
+
+- 重写 `test/smoke-workspace.mjs`（11 个场景）：
+  - worker mock 必须收到 `spec` 并断言 `spec.cwd`，然后**按 `spec.cwd` 下的相对路径**
+    落盘 —— 插件没传 cwd 就当场失败，不再靠测试自己猜目录来凑。
+  - 捕获 reviewer 的 `options.messages` JSON，断言 `changed_file_contents` 的
+    `status` / `content` 与磁盘逐字节一致。
+  - 覆盖相对 scope、绝对 scope、无 workspace 的绝对 scope（root 与 key 不同源）、
+    两轮返修 cwd 保持、非法 workspace（相对路径 / 不存在 / 指向文件）一律不派发。
+  - 新增根路径归一化断言：`/`、`C:/`、`D:\`、UNC 保留，残缺 UNC 丢弃，幂等，
+    相对路径行为不变。
+  - 审核方 mock 不再固定返回通过：先核对证据里有没有本轮改动文件的可读正文，
+    缺证据就判不通过，避免 mock 替插件掩盖证据缺失。
+  - 场景 11 是**旧实现自检**：设 `RELAY_OLD_INDEX` 指向 0.8.0 的 `index.js` 时，
+    复跑并断言旧实现「没传 cwd」且「绝对 delta path 读不到」，确认新测试真的能抓住这两个 bug。
+- 已验证：新测试在 0.8.0 上失败（`startActivation 必须收到 cwd`），
+  在「只修 cwd」的变体上仍失败（`status 应为 ok ... 实际 unreadable`），
+  在两个 bug 都修好后全通过。
+
 ## 0.8.0 — 2026-12-11
 
 ### 新增
