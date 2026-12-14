@@ -73,6 +73,7 @@ function fixture(options = {}) {
       listProviders: async () => [{ id: 'yg' }, { id: 'other' }],
       listModels: async () => [{ id: 'gpt-6.1-sol' }, { id: 'strong-model' }],
       async *stream(opts) {
+        if (options.reviewerError) throw new Error(options.reviewerError)
         state.reviewerPayloads.push({ options: opts })
         const index = state.reviewerPayloads.length - 1
         const verdict = state.verdicts[index] ?? { passed: true, score: 90, summary: 'ok', issues: [] }
@@ -117,6 +118,21 @@ const exec = () => ({
 })
 
 try {
+  {
+    const { relay, state } = fixture({ reviewerError: 'cannot get required service "llm" in inactive context' })
+    const out = await relay.execute({ task: '完成并审核', max_rounds: 3, verify_workspace: false }, exec())
+    assert.equal(out.passed, false)
+    assert.equal(out.stopped_reason, 'plugin-reloaded')
+    assert(out.summary.includes('插件重载导致审核未执行'))
+    assert.equal(out.answer, '第 1 轮报告')
+    assert.equal(out.history[0].worker_report, '第 1 轮报告')
+    assert.equal(state.workerCalls, 1, '插件失效不得继续派活或自动重试审核')
+    console.log('SCENARIO-LIFECYCLE OK（审核上下文失效时保留报告并明确停止）')
+  }
+  {
+    const { relay } = fixture({ reviewerError: 'provider network failure' })
+    await assert.rejects(relay.execute({ task: '普通错误不得伪报重载', max_rounds: 1 }, exec()), /provider network failure/)
+  }
   // ── 场景 1：审核方要材料 → 插件补读 → 重审，不额外派活 ──────────────────
   {
     const projectDir = await freshProject()

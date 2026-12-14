@@ -1452,6 +1452,30 @@ export function apply(ctx, rawConfig) {
    * @returns {Promise<{verdict: object, raw: string}>} 判定结果。
    */
   async function runReviewer(params) {
+    try {
+      return await runReviewerActive(params)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      // 热停用后旧调用仍可能等到 worker 返回；不能丢掉交付报告或继续派活。
+      if (!/cannot get (?:required service|property).*inactive context/i.test(detail)) throw error
+      return {
+        raw: '',
+        verdict: {
+          passed: false,
+          score: null,
+          interrupted: true,
+          summary: '插件重载导致审核未执行或未完成；已保留执行者报告，未获得有效独立审核结论。',
+          issues: [{
+            severity: 'blocker',
+            problem: '插件被停用或重载，旧调用上下文失效，不能继续调用审核服务。',
+            fix_hint: '不要重做已完成的工作；待插件稳定后，依据保留的执行者报告与现有文件单独复核。',
+          }],
+        },
+      }
+    }
+  }
+
+  async function runReviewerActive(params) {
     const { payload, route, signal } = params
     const options = {
       provider: route.provider,
@@ -1590,7 +1614,7 @@ export function apply(ctx, rawConfig) {
           additionalProperties: false,
         },
       },
-      stopped_reason: { type: 'string', description: '为什么停下：approved / human-accepted / human-stopped / declined / max-rounds / no-progress / aborted。' },
+      stopped_reason: { type: 'string', description: '为什么停下：approved / human-accepted / human-stopped / declined / max-rounds / no-progress / aborted / plugin-reloaded。' },
       warning: { type: 'string', description: '需要提醒用户的地方，例如 worker 与 reviewer 用了同一个模型。' },
       human: {
         type: 'object',
@@ -2061,6 +2085,11 @@ export function apply(ctx, rawConfig) {
         previousAttempt = worker.text
         previousIssues = verdict.issues
         finalSummary = verdict.summary
+
+        if (verdict.interrupted) {
+          stoppedReason = 'plugin-reloaded'
+          break
+        }
 
         if (verdict.passed) {
           passed = true
