@@ -1198,6 +1198,22 @@ window.__ModuleLoader__.load({
 
     /** 「工作流」标签页本体：第一级是全部子模型调用，点开看这一轮的完整情况。 */
     function WorkflowView(props) {
+      const useSession = typeof props.useSession === 'function' ? props.useSession : noSessions
+      const hasMore = useSession((state) => state && state.hasMore) === true
+      const loadingOlder = useSession((state) => state && state.loadingOlder) === true
+      const historyFailed = useSession((state) => state && state.historyLoadStatus) === 'error'
+      const historyState = React.useState('')
+      const historyStatus = historyState[0]
+      const setHistoryStatus = historyState[1]
+      const loadHistory = async () => {
+        setHistoryStatus('loading')
+        try {
+          await props.loadWorkflowHistory()
+          setHistoryStatus('')
+        } catch {
+          setHistoryStatus('error')
+        }
+      }
       const calls = collectRelayCalls(props)
       const runs = collectSubagentRuns(props, calls)
       const agentMessages = collectAgentMessages(props)
@@ -1240,8 +1256,20 @@ window.__ModuleLoader__.load({
           },
         },
         h('span', { style: { fontSize: 13.5, fontWeight: 600, color: C.text } }, '子模型调用'),
+        hasMore ? h('span', { style: { color: C.muted, fontSize: 11.5 } }, '当前已加载') : null,
+        hasMore && typeof props.loadWorkflowHistory === 'function'
+          ? h('button', {
+            type: 'button',
+            disabled: loadingOlder || historyStatus === 'loading',
+            onClick: loadHistory,
+          }, loadingOlder || historyStatus === 'loading' ? '加载历史中…'
+            : historyFailed || historyStatus === 'error' ? '重试加载全部历史' : '加载全部历史')
+          : null,
+        historyStatus === 'error'
+          ? h('span', { role: 'alert', style: { color: C.bad } }, '历史加载失败，已加载记录保留')
+          : null,
         visible.length === 0
-          ? h('span', { style: { color: C.muted, fontSize: 11.5 } }, '本会话还没有子模型调用')
+          ? h('span', { style: { color: C.muted, fontSize: 11.5 } }, hasMore ? '已加载范围内没有子模型调用' : '本会话还没有子模型调用')
           : h('span', { style: { color: C.muted, fontSize: 11.5 } },
             `${visible.length} 个子模型 · ${calls.length} 次 relay 派活 · ${approved} 次通过`),
         running > 0
@@ -1310,7 +1338,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sessions'],
       // 供冒烟测试直接验证内部组件；不进入任何 slot，不影响运行时。
       __components: { SubagentRun, RoundRow, HumanBlock, WorkflowView, RelayView },
       apply(ctx) {
@@ -1323,6 +1351,13 @@ window.__ModuleLoader__.load({
           id: KEY,
           order: VIEW_ORDER,
           label: () => '工作流',
+          inject: (sessionId) => ({
+            loadWorkflowHistory: async () => {
+              const binding = ctx.sessions.binding(sessionId)
+              if (!binding) throw new Error('会话尚未加载')
+              await binding.session.loadThrough(0)
+            },
+          }),
         }, WorkflowView))
       },
     }

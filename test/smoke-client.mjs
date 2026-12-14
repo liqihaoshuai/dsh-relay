@@ -43,12 +43,14 @@ globalThis.window = {
 await import('../client.js')
 
 assert.ok(plugin, '__ModuleLoader__.load 没有被调用')
-assert.deepStrictEqual(plugin.exports.inject, ['slots'])
+assert.deepStrictEqual(plugin.exports.inject, ['slots', 'sessions'])
 assert.strictEqual(typeof plugin.exports.apply, 'function')
 
 // ---- 注册检查 --------------------------------------------------------------
 const registrations = []
+const historyRequests = []
 plugin.exports.apply({
+  sessions: { binding(id) { return { session: { async loadThrough(seq) { historyRequests.push({ id, seq }) } } } } },
   slots: {
     inject(name, callback) {
       assert.ok(name === 'tool.call.toolview' || name === 'conversation.view', `unexpected slot: ${name}`)
@@ -70,7 +72,9 @@ const RelayView = toolview.component
 assert.strictEqual(typeof RelayView, 'function')
 
 assert.ok(view, '没有注册 conversation.view')
-assert.deepStrictEqual(view.options, { name: 'conversation.view', id: 'relay', order: 20, label: view.options.label })
+assert.deepStrictEqual(view.options, { name: 'conversation.view', id: 'relay', order: 20, label: view.options.label, inject: view.options.inject })
+await view.options.inject('history-session').loadWorkflowHistory()
+assert.deepStrictEqual(historyRequests, [{ id: 'history-session', seq: 0 }])
 assert.strictEqual(view.options.label(), '工作流')
 const WorkflowView = view.component
 assert.strictEqual(typeof WorkflowView, 'function')
@@ -778,6 +782,32 @@ for (const [label, human] of [
     console.error(`FAIL ${label}: ${error && error.message}`)
     process.exitCode = 1
   }
+}
+
+// 历史未加载完整时不可报告整个会话为空，并可直接调用宿主历史加载入口。
+{
+  hookCursor = 0
+  hookState.length = 0
+  let loaded = false
+  const tree = WorkflowView({
+    sessionId: 'paged',
+    useSession: selector => selector({ hasMore: true, loadingOlder: false }),
+    loadWorkflowHistory: async () => { loaded = true },
+  })
+  const flat = JSON.stringify(tree)
+  assert(flat.includes('当前已加载'))
+  assert(flat.includes('已加载范围内没有子模型调用'))
+  assert(!flat.includes('本会话还没有子模型调用'))
+  function findLoad(node) {
+    if (!node || typeof node !== 'object') return undefined
+    if (node.type === 'button' && node.children?.includes('加载全部历史')) return node
+    for (const child of node.children ?? []) {
+      const found = findLoad(child)
+      if (found) return found
+    }
+  }
+  await findLoad(tree).props.onClick()
+  assert.equal(loaded, true)
 }
 
 if (process.exitCode !== 1) console.log('CARD SMOKE OK')
