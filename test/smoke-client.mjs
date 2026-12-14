@@ -321,11 +321,13 @@ for (const expected of [
   }
 }
 
-// ---- 人工节点徽标文案：七种 stopped 都要有人话 -----------------------------
+// ---- 人工节点徽标文案：每种 stopped 都要有人话，不能露出英文原串 -------------
 const STOP_TEXT = {
   approved: '审核通过',
   'human-accepted': '你已接收',
   'human-stopped': '按你要求停下',
+  'handoff-to-caller': '主模型接手',
+  'plugin-reloaded': '插件重载，未审核',
   declined: '未动手',
   'max-rounds': '轮次用尽',
   'no-progress': '连续无进展',

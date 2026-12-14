@@ -55,12 +55,13 @@ function fixture(options = {}) {
     verdicts: options.verdicts ?? [],
     answers: options.answers ?? (async () => []),
   }
+  state.askRequests = []
   const ctx = {
     logger: () => ({ info() {}, warn() {}, debug() {} }),
     effect: (fn) => { fn(); return () => {} },
     tools: { register(def) { state.registered.push(def); return () => {} } },
     get: (name) => (name === 'userQuestions'
-      ? { async ask(request) { return { answers: await state.answers(request) } } }
+      ? { async ask(request) { state.askRequests.push(request); return { answers: await state.answers(request) } } }
       : undefined),
     systemPrompt: { section() {}, getSectionOrder() { return 1 }, getContextOrder() { return 1 } },
     llm: {
@@ -258,6 +259,83 @@ try {
     assert.ok(notes.includes('不可用'), `要让用户知道没换成，实际 ${JSON.stringify(out.human.notes)}`)
     assert.ok(notes.includes('nope/not-a-model'), '要指出他想换到哪')
     console.log('SCENARIO-GAP-4 OK（换人失败时如实说明并留在原执行者）')
+  }
+
+  // ── 场景 5：升级只有一个问题，四个选项；主模型接手即停止 ─────────────────
+  {
+    const projectDir = await freshProject()
+    const { relay, state } = fixture({
+      escalateAfter: 1,
+      verdicts: [
+        { passed: false, score: 30, summary: '不对', issues: [{ severity: 'major', problem: '没实现', fix_hint: '重写' }] },
+      ],
+      answers: async () => ([{ id: 'relay-escalate', selected: ['主模型自己修改自己测试'] }]),
+    })
+    const out = await relay.execute({
+      task: '改项目', acceptance: '有实现', max_rounds: 3, workspace: projectDir,
+    }, exec())
+    // 升级问卷只问一次、只含一个问题，不再出现第二个「换成哪个执行者」。
+    const escalateAsks = state.askRequests.filter((r) => r.questions.some((q) => q.id === 'relay-escalate'))
+    assert.equal(escalateAsks.length, 1)
+    assert.equal(escalateAsks[0].questions.length, 1, '升级只能有一个问题')
+    const labels = escalateAsks[0].questions[0].options.map((o) => o.label)
+    assert.ok(labels.some((l) => l.startsWith('继续')), `缺少继续选项：${JSON.stringify(labels)}`)
+    assert.ok(labels.some((l) => l.startsWith('我都改好了')))
+    assert.ok(labels.some((l) => l.startsWith('别跑了')))
+    assert.ok(labels.some((l) => l.startsWith('换一个执行者')), '换执行者必须是同一问题的选项')
+    assert.ok(labels.some((l) => l.startsWith('主模型自己修改自己测试')), '缺少主模型接手选项')
+    assert.ok(String(escalateAsks[0].questions[0].detail).includes('yg/gpt-6.1-sol'), '换人写法要写在同一个问题里')
+    // 选了主模型接手：停止、不通过、保留报告、不再派第二轮。
+    assert.equal(out.stopped_reason, 'handoff-to-caller')
+    assert.equal(out.passed, false, '主模型接手不等于审核通过')
+    assert.equal(state.workerCalls, 1, '接手后不得再派活')
+    assert.equal(out.answer, '第 1 轮报告', '报告必须交回主模型')
+    assert.ok(out.summary.includes('主模型接手'))
+    console.log('SCENARIO-GAP-5 OK（升级单问题四选项，主模型接手即停止并交回报告）')
+  }
+
+  // ── 场景 6：选了换执行者但没写路由 → 留在原执行者继续，不停任务 ─────────
+  {
+    const projectDir = await freshProject()
+    const { relay, state } = fixture({
+      escalateAfter: 1,
+      verdicts: [
+        { passed: false, score: 30, summary: '不对', issues: [{ severity: 'major', problem: '没实现', fix_hint: '重写' }] },
+        { passed: true, score: 92, summary: 'ok', issues: [] },
+      ],
+      answers: async () => ([{ id: 'relay-escalate', selected: ['换一个执行者再跑'] }]),
+    })
+    const out = await relay.execute({
+      task: '改项目', acceptance: '有实现', max_rounds: 2, workspace: projectDir,
+    }, exec())
+    assert.equal(state.workerCalls, 2, '没写路由也要继续重做')
+    assert.equal(state.agentOptions[1].provider, 'yg')
+    assert.equal(out.human.routeSwitches, undefined)
+    assert.ok(out.human.notes.join('\n').includes('仍用当前执行者'))
+    console.log('SCENARIO-GAP-6 OK（换人未写路由时继续而非停掉任务）')
+  }
+
+  // ── 场景 7：自由输入里的路径形态文字不得被误判成换执行者 ─────────────────
+  {
+    const projectDir = await freshProject()
+    const { relay, state } = fixture({
+      escalateAfter: 1,
+      verdicts: [
+        { passed: false, score: 30, summary: '不对', issues: [{ severity: 'major', problem: '没实现', fix_hint: '重写' }] },
+        { passed: true, score: 92, summary: 'ok', issues: [] },
+      ],
+      answers: async () => ([
+        { id: 'relay-escalate', selected: [], custom: '参考 backend/app 的实现，别自己编' },
+      ]),
+    })
+    const out = await relay.execute({
+      task: '改项目', acceptance: '有实现', max_rounds: 2, workspace: projectDir,
+    }, exec())
+    assert.equal(state.agentOptions[1].provider, 'yg', '路径文字不能触发换执行者')
+    assert.equal(out.human.routeSwitches, undefined)
+    assert.ok(!out.human.notes.join('\n').includes('要求换到'), `不该出现换人记录：${JSON.stringify(out.human.notes)}`)
+    assert.ok(state.workerPrompts[1].includes('backend/app'), '这条意见仍要送到 worker')
+    console.log('SCENARIO-GAP-7 OK（路径文字不会被误判成换执行者）')
   }
 
   console.log('EVIDENCE GAP OK')

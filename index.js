@@ -449,14 +449,15 @@ const FILE_LIKE_SUFFIX = /\.(?:js|mjs|cjs|ts|tsx|jsx|vue|py|md|json|ya?ml|css|sc
  * 只被塞进 human.notes 显示，路由根本没换，下一轮还是原模型重做——等于没听人的话。
  * 这里把它解析成真实路由，解析不出就不猜。
  * @param {string} guidance 人类指示原文。
- * @param {{allowBare?: boolean}} [options] allowBare=true 表示「只给了路由、没给动词」也算（用于专门的换人提问）。
  * @returns {{provider: string, model: string}|undefined} 目标路由。
  */
-function parseRouteSwitch(guidance, options = {}) {
+function parseRouteSwitch(guidance) {
   const text = typeof guidance === 'string' ? guidance.trim() : ''
   if (text.length === 0) return undefined
-  const hasSwitchVerb = /换|改成|改到|改用|改用|切换|使用|\buse\b|\bswitch\b|\bchange\b/i.test(text)
-  if (!hasSwitchVerb && options.allowBare !== true) return undefined
+  // 必须有「换/改用」这类动词才算换人指令。只凭一个 provider/model 形态的串
+  // （如「参考 backend/app 的实现」）就切执行者，会把人没要求的事做了。
+  const hasSwitchVerb = /换|改成|改到|改用|切换|使用|\buse\b|\bswitch\b|\bchange\b/i.test(text)
+  if (!hasSwitchVerb) return undefined
   // 显式写法优先级最高：provider=xx model=yy。
   const providerEq = /provider\s*[=:：]\s*[`"']?([A-Za-z0-9._-]+)/i.exec(text)
   const modelEq = /model\s*[=:：]\s*[`"']?([A-Za-z0-9._:/@-]+)/i.exec(text)
@@ -472,6 +473,8 @@ function parseRouteSwitch(guidance, options = {}) {
     const model = match[2]
     if (provider.length === 0 || model.length === 0) continue
     if (FILE_LIKE_SUFFIX.test(model) || FILE_LIKE_SUFFIX.test(provider)) continue
+    // 说明文字里的占位写法（provider/model）不是真实路由，别把它当成换人指令。
+    if (provider === 'provider' && model === 'model') continue
     return { provider, model }
   }
   return undefined
@@ -938,8 +941,16 @@ async function escalateToHuman(params) {
     { label: '别跑了，到此为止', description: '停下来，把已产出的内容和未解决的问题原样交给我。' },
   )
   if (canContinue) {
-    options.push({ label: '换一个执行者再跑', description: '在下面的「换成哪个执行者」里写 provider/model（如 yg/gpt-6.1-sol），我用新路由接着重做。' })
+    options.push({
+      label: '换一个执行者再跑',
+      description: '在本问题的自由输入里写 provider/model（如 yg/gpt-6.1-sol），我用新路由接着重做；不写就仍用当前执行者。',
+    })
   }
+  // 主模型自己接手：不再消耗 relay 轮次，把报告与未解决问题交回调用方。
+  options.push({
+    label: '主模型自己修改自己测试',
+    description: 'relay 到此停止，把执行者报告和未解决的问题交回主模型，由它直接修改并验证。',
+  })
   const request = {
     questions: [
       {
@@ -949,19 +960,9 @@ async function escalateToHuman(params) {
         detail: [
           `【任务】\n${clip(task, 900)}`,
           `【最后一轮的问题】\n${issues.length > 0 ? clip(renderIssues(issues), 1400) : '（审核方没有列出问题）'}`,
+          `【当前执行者】${workerRouteLabel.length > 0 ? workerRouteLabel : '（未知）'}。要换人就把 provider/model 写进本问题的自由输入，例如 yg/gpt-6.1-sol。`,
         ].join('\n\n'),
         options,
-      },
-      {
-        // 换执行者必须能拿到目标路由，否则「换一个执行者再跑」只是句口号，
-        // 下一轮还是原模型，等于白问。
-        id: 'relay-route',
-        header: '换成哪个执行者',
-        question: '要换成哪个 provider/model？写在这里就会真的切过去；不换就选下面第一项或留空。',
-        detail: `当前执行者：${workerRouteLabel.length > 0 ? workerRouteLabel : '（未知）'}。写法示例：yg/gpt-6.1-sol 或 provider=yg model=gpt-6.1-sol。`,
-        options: [
-          { label: '不换，沿用当前执行者', description: '忽略这一项，继续用现在的模型重做。' },
-        ],
       },
     ],
   }
@@ -970,32 +971,34 @@ async function escalateToHuman(params) {
   if (result.status !== 'answered') return { outcome: 'unavailable', note: result.message === '' ? '没有答话' : result.message, guidance: '' }
 
   const item = answerOf(result.answers, 'relay-escalate')
-  const routeAnswer = answerOf(result.answers, 'relay-route')
-  const routeText = routeAnswer.custom.trim()
+  // 换执行者的目标路由与自由意见共用同一个输入框：写了路由就切，写了别的就当年意见。
+  const routeText = item.custom.trim()
   if (item.skipped) return { outcome: 'unavailable', note: '你跳过了这次升级询问', guidance: '' }
   if (item.custom.trim().length > 0) {
     const custom = item.custom.trim()
     // 「work 换成 yg/gpt-6.1-sol 进行修改」：既是意见，也是换人指令，两样都要落地。
-    const route = parseRouteSwitch(custom, { allowBare: true }) ?? (routeText.length > 0 ? parseRouteSwitch(routeText, { allowBare: true }) : undefined)
+    // 必须带「换/改用」这类动词才算换人：否则「参考 backend/app 的实现」会被当成
+    // 换到 backend/app，白白污染备注，甚至真的把执行者切走。
+    const route = parseRouteSwitch(custom)
     return { outcome: 'continue', note: '你补充了意见。', guidance: custom, ...route === undefined ? {} : { route } }
   }
   const choice = item.selected[0] ?? ''
   if (choice.startsWith('我都改好了')) return { outcome: 'accept', note: '你本人确认接收当前产物。', guidance: '' }
   if (choice.startsWith('别跑了')) return { outcome: 'stop', note: '你选择了到此为止。', guidance: '' }
+  if (choice.startsWith('主模型')) {
+    return { outcome: 'handoff', note: '你让主模型接手修改与测试，relay 到此停止。', guidance: '' }
+  }
   if (choice.startsWith('换一个执行者')) {
-    const route = routeText.length > 0 ? parseRouteSwitch(routeText, { allowBare: true }) : undefined
-    if (route === undefined) {
-      return {
-        outcome: 'stop',
-        note: '你选择了换执行者，但没给出可用的 provider/model（例如 yg/gpt-6.1-sol），这次先停。',
-        guidance: '',
-      }
+    // 自由输入为空时这里必然拿不到路由（有输入就已在上面的分支返回）：
+    // 不说换成谁就不要把任务停掉，留在原执行者继续并说明没换。
+    return {
+      outcome: 'continue',
+      note: '你选了换执行者，但没写 provider/model，仍用当前执行者重做。',
+      guidance: '',
     }
-    return { outcome: 'continue', note: `你要换成 ${route.provider}/${route.model} 重做。`, guidance: '', route }
   }
   if (choice.startsWith('继续')) {
-    const route = routeText.length > 0 ? parseRouteSwitch(routeText, { allowBare: true }) : undefined
-    return { outcome: 'continue', note: '你选择了继续重做。', guidance: '', ...route === undefined ? {} : { route } }
+    return { outcome: 'continue', note: '你选择了继续重做。', guidance: '' }
   }
   return { outcome: 'stop', note: '不认识的选择，按停止处理。', guidance: '' }
 }
@@ -1614,7 +1617,7 @@ export function apply(ctx, rawConfig) {
           additionalProperties: false,
         },
       },
-      stopped_reason: { type: 'string', description: '为什么停下：approved / human-accepted / human-stopped / declined / max-rounds / no-progress / aborted / plugin-reloaded。' },
+      stopped_reason: { type: 'string', description: '为什么停下：approved / human-accepted / handoff-to-caller / human-stopped / declined / max-rounds / no-progress / aborted / plugin-reloaded。' },
       warning: { type: 'string', description: '需要提醒用户的地方，例如 worker 与 reviewer 用了同一个模型。' },
       human: {
         type: 'object',
@@ -2138,6 +2141,13 @@ export function apply(ctx, rawConfig) {
           stoppedReason = 'human-accepted'
           finalSummary = `${finalSummary}（由你本人确认接收，未经审核方通过）`
           rejectedInARow = 0
+          break
+        }
+        // 主模型接手：不把这次算作通过，也不继续派活，把报告与问题交回调用方。
+        if (decision.outcome === 'handoff') {
+          stoppedReason = 'handoff-to-caller'
+          finalSummary = `${finalSummary}（你选择由主模型接手修改与测试，relay 未完成独立审核）`
+          human.notes = [...human.notes, decision.note]
           break
         }
         if (decision.outcome === 'continue') {

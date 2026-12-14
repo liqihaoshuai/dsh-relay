@@ -47,6 +47,8 @@ window.__ModuleLoader__.load({
       approved: '审核通过',
       'human-accepted': '你已接收',
       'human-stopped': '按你要求停下',
+      'handoff-to-caller': '主模型接手',
+      'plugin-reloaded': '插件重载，未审核',
       declined: '未动手',
       'max-rounds': '轮次用尽',
       'no-progress': '连续无进展',
