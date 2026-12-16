@@ -49,6 +49,9 @@
           # 派发之前先出一张确认清单（任务摘要 / 验收标准 / 指纹范围 / 两条路由 / 最多几轮），
           # 可以改验收标准，也可以「先别动手」。设成 false 就是以前的行为。
           confirmBeforeStart: true
+          # 调用 relay 时没有指定 worker / reviewer 时，在对话里询问：用默认路由，还是用户自己选。
+          # 设为 false 可关闭这个询问（直接使用默认路由）。
+          confirmRoute: true
           # 被连续驳回这么多轮之后，把「继续 / 别再跑了 / 改成这样」交给人决定。
           # 0 表示关掉这个节点；上限 6（和 maxRounds 一致）。
           escalateAfter: 3
