@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.0.0 — 2026-12-16
+
+1.0：默认开箱即用、证据链补齐、指纹升级、主体拆模块。
+
+### 默认路由改为 DSH 账号自带模型（所有人通用，不依赖个人配置）
+
+- 默认 worker：`deepseek-account/deepseek-flash`（显示名 DeepSeek-V4.1-Flash）。
+- 默认 reviewer：`deepseek-account/deepseek-v4-pro`（显示名 DeepSeek-V4-Pro）。
+- 两者都是 DSH 账号自带的模型，任何登录了 DSH 账号的环境都可用，不再默认指向某个第三方 provider 的示例路由。
+- 优先级：显式参数 > 插件配置（`cordis.patch.yml`）> 上述默认值。`cordis.patch.yml` 里的示例路由同步改为这两个模型。
+- 注意：默认 reviewer 与 worker 同属 DSH 账号、但模型不同（Flash 执行、Pro 审核）；环境里若有其它厂商模型，仍建议显式让 reviewer 跨厂商。
+
+### 验证命令原始输出结构化回传
+
+- worker 报告末尾必须附 `<!-- relay-verification -->` 包住的 JSON 验证记录：`commands[].command / exit_code / output`（可带 `notes`）。
+- 插件解析并校验格式（`ok` / `missing` / `invalid`），**原样**送进审核载荷的 `verification_evidence` 字段；报告正文与验证块分离，不重复出现。
+- 审核方协议新增两条：要求跑命令/测试而验证记录缺失或非法时判不通过；验收标准要求命令通过时必须核对结构化记录里的退出码与原始输出，不采信正文里「已通过」的口头声明。
+- 返回的每轮 `history[].verification`、渲染文本与卡片投影都带上验证记录；旧历史缺该字段时投影为 `{status:'missing',commands:[]}`，不崩。
+- 边界如实说明：插件**不重新执行**这些命令，`status=ok` 只代表格式完整，命令与输出的真实性仍由审核方交叉核对。
+
+### 工作区指纹升级为内容哈希
+
+- 每个文件签名从 `size:mtime` 改为 `size:mtimeSec:h:SHA-256`，同大小、同秒写入的改动不再漏检。
+- 超过 4 MiB 的文件不读全文，退回 `size:mtime:s`，避免大仓库扫爆内存；该盲区已写入 README。
+
+### index.js 拆分为 lib/ 模块
+
+- `lib/config.js`（配置、默认路由、扫描路径）、`lib/fingerprint.js`（指纹与 diff）、`lib/text.js`（截断/解析/结论归一化）、`lib/prompts.js`（提示词）、`lib/evidence.js`（证据与验证记录）、`lib/human.js`（人工节点）、`lib/route.js`（路由解析与校验）、`lib/plugin.js`（apply 状态机）。
+- 根 `index.js` 只做装配与对外导出，原有导出名（`apply`、`collectFileEvidence`、`reviewerPayload`、`normalizeIncludes`、`resolveScanPath`）全部保留。
+
+### 测试
+
+- 新增 `test/smoke-v1.mjs`：默认路由、同大小同秒内容改动识别、验证记录解析/非法格式/载荷透传、端到端与卡片投影、旧历史兼容。
+- `test/smoke-route-edge.mjs` 按新默认路由语义更新；`test/smoke-evidence-gap.mjs` 显式指定路由，避免依赖默认值。
+
 ## 0.9.4 — 2026-12-14
 
 - 升级拍板合并成一个问题、四个选项：继续重做 / 我都改好了照此接收 / 别跑了到此为止 / 换一个执行者再跑 / 主模型自己修改自己测试。换执行者的 provider/model 写在同一个问题的自由输入里，不再弹第二个问题。

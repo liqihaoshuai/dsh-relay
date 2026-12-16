@@ -16,24 +16,26 @@
         # 最多几轮（含首轮），1-6。
         maxRounds: 3
 
-        # 执行者：真正动手、能读写文件和跑命令的那个。
-        # ↓↓↓ 这三个值是示例，先调 relay_routes 看你的环境里有什么，再改成真实可用的路由。
-        #     路由写错不会静默失败：调用时会直接报「provider "X" has no configured model "Y"」。
+        # 默认路由：DSH 账号自带的两个模型，任何登录了 DSH 账号的环境都可用，不需要额外配置。
+        # 想用别的模型就在下面显式改掉，或在调用 relay 时传 worker / reviewer 参数覆盖。
+        #
+        # 执行者：DSH 账号的 DeepSeek-V4.1-Flash（模型 id 为 deepseek-flash，显示名 DeepSeek-V4.1-Flash）。
         worker:
-          provider: workbuddy
-          model: deepseek-v4.1-flash
+          provider: deepseek-account
+          model: deepseek-flash
           # reasoningEffort: high
 
-        # 审核者：一次无工具的模型调用，只判定不施工。
-        # 故意用与 worker 不同厂商的模型——同源审核容易自我确认。
+        # 审核者：DSH 账号的 DeepSeek-V4-Pro（一次无工具的模型调用，只判定不施工）。
         reviewer:
-          provider: yg
-          model: gpt-5.6-sol
+          provider: deepseek-account
+          model: deepseek-v4-pro
           reasoningEffort: high
           # 推理模型通常只接受默认温度，所以这里不设 temperature；
           # 换到普通对话模型后可以加 temperature: 0.1 让判定更稳定。
+          # 两者同属 DSH 账号但模型不同；若你所在环境还有别的厂商模型，
+          # 可把 reviewer 换成不同厂商以进一步降低同源倾向。
 
-        # 工作区指纹比对：worker 声称完成但文件没动，会被当作证据交给审核方。
+        # 工作区指纹比对：每轮对文件做 size + mtime + SHA-256 内容哈希，worker 声称完成但文件没动会被当作证据交给审核方。
         workspaceScan:
           enabled: true
           maxFiles: 4000

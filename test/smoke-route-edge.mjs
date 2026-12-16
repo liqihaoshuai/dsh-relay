@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 const mod = await import('../index.js')
 
-function makeCtx(providers = ['yg', 'workbuddy']) {
+function makeCtx(providers = ['deepseek-account', 'yg', 'workbuddy']) {
   const registered = []
   const ctx = {
     logger: () => ({ info() {}, warn() {}, debug() {} }),
@@ -84,29 +84,35 @@ const exec = () => ({
   console.log('3 OK 本 provider 前缀被正确剥掉')
 }
 
-// 4) 空 provider / model 会回退到父会话路由（这是设计行为），不该崩
+// 4) 空 provider / model 回退到插件默认路由（DSH 账号自带模型），不再继承父会话的任意路由
 {
   const relay = makeCtx()
   const out = await relay.execute({ task: 'x', max_rounds: 1, worker: { provider: '', model: '' } }, exec())
     .catch((e) => ({ error: e.message }))
-  // 父会话是 yg/gpt-6.1-sol，所以应继承它并跑通，而不是报「路由未确定」
   if (out.error) {
-    assert.ok(false, `空路由应回退到父会话，不该报错：${out.error}`)
+    assert.ok(false, `空路由应回退到默认路由，不该报错：${out.error}`)
   }
-  assert.equal(out.worker_route, 'yg/gpt-6.1-sol', '空路由应继承父会话的 provider/model')
-  console.log('4 OK 空路由回退到父会话')
+  assert.equal(out.worker_route, 'deepseek-account/deepseek-flash', '空路由应回退到默认 worker（DSH 账号自带 DeepSeek-V4.1-Flash）')
+  assert.equal(out.reviewer_route, 'deepseek-account/deepseek-v4-pro', '默认 reviewer 应是 DSH 账号自带 DeepSeek-V4-Pro')
+  console.log('4 OK 空路由回退到默认路由')
 }
 
-// 4b) 父会话也没有路由时，才应报「路由未确定」
+// 4b) 父会话没有任何路由也不影响默认路由生效；环境里没有默认 provider 时才报「不可用」
 {
   const relay = makeCtx()
   const bareExec = () => ({
     signal: new AbortController().signal,
     agent: { id: 's1', session: { header: { cwd: process.cwd() }, requestHeader: () => ({ config: {} }) } },
   })
-  const err = await relay.execute({ task: 'x', max_rounds: 1 }, bareExec()).catch((e) => e.message)
-  assert.ok(String(err).includes('路由未确定'), `父会话也无路由时应报「路由未确定」，实际：${String(err).slice(0, 120)}`)
-  console.log('4b OK 完全无路由时报「路由未确定」')
+  const out = await relay.execute({ task: 'x', max_rounds: 1 }, bareExec())
+  assert.equal(out.worker_route, 'deepseek-account/deepseek-flash')
+  assert.equal(out.reviewer_route, 'deepseek-account/deepseek-v4-pro')
+  console.log('4b OK 父会话无路由时仍用默认路由')
+
+  const noDefault = makeCtx(['yg', 'workbuddy'])
+  const err = await noDefault.execute({ task: 'x', max_rounds: 1 }, bareExec()).catch((e) => e.message)
+  assert.ok(String(err).includes('不可用'), `默认 provider 不存在时应报不可用，实际：${String(err).slice(0, 120)}`)
+  console.log('4c OK 默认 provider 不在环境里时给出不可用提示')
 }
 
 // 5) llm 没有 listProviders 时，路由失败仍要有基本提示，不能崩
