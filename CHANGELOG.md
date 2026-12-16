@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.1 — 2026-12-16
+
+1.0.0 的宿主兼容性与边界修复。
+
+- **修复 DSH 0.3.0-rc.2 下工具注册失败**：`history[].verification.commands[].exit_code` 的输出 schema 从 `type: ['integer', 'null']` 改为宿主支持子集内的 `oneOf: [{type:'integer'}, {type:'null'}]`。DSH 的 `assertSupportedJsonSchema` 明确拒绝 type 数组，1.0.0 会在注册 `relay` 工具时抛 JsonSchemaError。
+- **新增宿主 schema 子集回归测试** `test/smoke-host-schema.mjs`：镜像 DSH `dsh-tools` 的受支持子集（单 type 字符串、oneOf、允许的关键字等），注册 `relay` / `relay_routes` 后逐个校验 parameters 与 output.schema。
+- **结构化验证记录加上限**：最多 20 条命令、单条命令 500 字符、单条输出 4000 字符、全部输出合计 16000 字符、notes 800 字符；超出的命令/输出被省略或截断，并在 `notes` 里写明数量。审核载荷不再可能被大量命令撑到 MB 级。
+- **路由按整对解析**：`normalizeConfig` 只在 provider 与 model 都缺时回落到默认路由；只配置一半不再与默认的另一半拼接成错误模型（如 `yg/deepseek-flash`），而是路由未确定、由 `assertRoute` 报错。`resolveRoute` 同样按整对选择来源。
+- **报告正文剥离验证块**：返回历史的 `worker_report` 与最终 `answer` 不再重复包含 `<!-- relay-verification -->` 原始块（结构化记录仍在 `history[].verification` 与审核载荷里），下一轮提供给 worker 的上一轮报告同样不再带原始块。
+- **界面展示验证记录**：`client.js` 的轮次卡片与子模型调用面板展开后显示「验证命令」、退出码、原始输出与 notes；`invalid` 时显示格式错误；旧记录没有该字段时不显示。
+- **默认 reviewer 推理强度对齐**：`normalizeConfig({})` 的 reviewer `reasoningEffort` 默认值也设为 `high`，与随包 `cordis.patch.yml` 一致。
+- README 补充：验证记录展示上限、读不到正文时的指纹降级（`:s` 签名）与大仓库哈希成本说明。
+
 ## 1.0.0 — 2026-12-16
 
 1.0：默认开箱即用、证据链补齐、指纹升级、主体拆模块。

@@ -419,6 +419,24 @@ for (const [stopped, text] of Object.entries(STOP_TEXT)) {
     console.error('FAIL 旧轮次数据不应渲染报告标题')
     process.exitCode = 1
   }
+  // 结构化验证记录：展开轮次要能看到命令、退出码与原始输出
+  const verifiedRound = {
+    ...firstRound,
+    verification: { status: 'ok', commands: [{ command: 'npm test', exit_code: 0, output: '12 passed' }], notes: '全部通过' },
+  }
+  const flatVerified = JSON.stringify(roundRow(verifiedRound, 0, true), (key, value) => (typeof value === 'function' ? undefined : value))
+  for (const expected of ['验证命令', 'npm test', '退出码 0', '12 passed', '全部通过']) {
+    if (!flatVerified.includes(expected)) {
+      console.error(`FAIL 轮次验证记录缺少: ${expected}`)
+      process.exitCode = 1
+    }
+  }
+  const invalidRound = { ...firstRound, verification: { status: 'invalid', commands: [], error: '不是合法 JSON' } }
+  const flatInvalid = JSON.stringify(roundRow(invalidRound, 0, true), (key, value) => (typeof value === 'function' ? undefined : value))
+  if (!flatInvalid.includes('格式非法') || !flatInvalid.includes('不是合法 JSON')) {
+    console.error('FAIL 非法验证记录应展示错误')
+    process.exitCode = 1
+  }
 }
 
 // ---- 点开一条子模型调用，必须看到这一轮的报告与审核结论 ---------------------

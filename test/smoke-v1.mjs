@@ -14,6 +14,9 @@ const {
   snapshotWorkspace, diffSnapshots,
   extractVerificationEvidence, stripVerificationBlock, reviewerPayload,
 } = mod
+const {
+  VERIFICATION_MAX_COMMANDS, VERIFICATION_MAX_TOTAL_CHARS, VERIFICATION_MAX_OUTPUT_CHARS,
+} = await import('../lib/evidence.js')
 
 // ── A. 默认路由 ─────────────────────────────────────────────────────────────
 {
@@ -32,7 +35,28 @@ const {
   assert.equal(custom.reviewer.provider, 'p2')
   assert.equal(custom.reviewer.model, 'm2')
   assert.equal(custom.reviewer.reasoningEffort, 'high')
-  console.log('A OK 默认路由为 DSH 账号自带模型，显式配置优先')
+  assert.equal(cfg.reviewer.reasoningEffort, 'high', '默认 reviewer 推理强度应与随包 cordis.patch.yml 一致')
+  // 半覆盖：只给 provider 或只给 model 时，不能拿默认路由的另一半来拼；缺的一半保持为空，
+  // 由 assertRoute 报「路由未确定」。
+  const halfProvider = normalizeConfig({ worker: { provider: 'yg' } })
+  assert.equal(halfProvider.worker.provider, 'yg')
+  assert.equal(halfProvider.worker.model, '', '只配 provider 时不应拼上默认的 deepseek-flash')
+  const halfModel = normalizeConfig({ reviewer: { model: 'gpt-6.1-sol' } })
+  assert.equal(halfModel.reviewer.provider, '', '只配 model 时不应拼上默认的 deepseek-account')
+  assert.equal(halfModel.reviewer.model, 'gpt-6.1-sol')
+  // resolveRoute 按整对选择来源，不跨来源拼半对
+  const { resolveRoute } = await import('../lib/route.js')
+  const parent = { session: { requestHeader: () => ({ config: { provider: 'pp', model: 'mm' } }) } }
+  const pickedRequestHalf = resolveRoute({ provider: 'yg' }, { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: '' }, parent)
+  assert.equal(pickedRequestHalf.provider, 'yg')
+  assert.equal(pickedRequestHalf.model, '')
+  const pickedConfigHalf = resolveRoute({}, { provider: 'yg', model: '', reasoningEffort: '' }, parent)
+  assert.equal(pickedConfigHalf.provider, 'yg')
+  assert.equal(pickedConfigHalf.model, '')
+  const pickedDefault = resolveRoute({}, { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: '' }, parent)
+  assert.equal(pickedDefault.provider, 'deepseek-account')
+  assert.equal(pickedDefault.model, 'deepseek-flash')
+  console.log('A OK 默认路由为 DSH 账号自带模型，显式配置优先，半覆盖不跨来源拼对')
 }
 
 // ── B. 内容哈希指纹 ─────────────────────────────────────────────────────────
@@ -119,6 +143,44 @@ try {
   console.log('C OK 结构化验证记录的解析、校验与载荷透传')
 }
 
+// ── C2. 验证记录上限：条数、单条/总输出、notes 都有封顶，省略如实写进 notes ──
+{
+  const wrap = (obj) => `报告\n<!-- relay-verification -->\n${JSON.stringify(obj)}\n<!-- /relay-verification -->`
+  const huge = {
+    commands: Array.from({ length: 200 }, (_, index) => ({
+      command: `cmd ${String(index).padStart(3, '0')} ${'c'.repeat(1200)}`,
+      exit_code: index % 2,
+      output: 'x'.repeat(7999),
+    })),
+    notes: 'n'.repeat(5000),
+  }
+  const capped = extractVerificationEvidence(wrap(huge))
+  assert.equal(capped.status, 'ok')
+  assert.ok(capped.commands.length > 0 && capped.commands.length <= VERIFICATION_MAX_COMMANDS, `命令条数必须封顶，实际 ${capped.commands.length}`)
+  const totalOutput = capped.commands.reduce((sum, item) => sum + item.output.length, 0)
+  assert.ok(totalOutput <= VERIFICATION_MAX_TOTAL_CHARS, `验证输出总量必须封顶，实际 ${totalOutput}`)
+  assert.ok(capped.commands.every((item) => item.output.length <= VERIFICATION_MAX_OUTPUT_CHARS))
+  assert.ok(capped.commands.every((item) => item.command.length <= 600), 'command 也要截断')
+  assert.ok(capped.notes.length < 1500, `notes 必须封顶，实际 ${capped.notes.length}`)
+  assert.ok(capped.notes.includes('省略'), '省略命令要在 notes 里说明')
+  assert.ok(capped.notes.includes('截断'), '截断输出要在 notes 里说明')
+  // 载荷体积必须被限制住，而不是 1.6MB 级别
+  const payload = reviewerPayload({
+    input: { task: 't', acceptance: 'a' }, round: 1, attempt: 'x',
+    delta: { changed: [], added: [], removed: [], total: 0 }, scanEnabled: true, truncated: false,
+    previousIssues: [], scanScope: [], fileEvidence: [], verification: capped,
+  })
+  assert.ok(payload.length < 40000, `审核载荷必须受控，实际 ${payload.length}`)
+  // 条数上限单独验证：每条输出很短时会保留满 20 条，其余在 notes 中说明
+  const manyShort = extractVerificationEvidence(wrap({
+    commands: Array.from({ length: 35 }, (_, index) => ({ command: `echo ${index}`, exit_code: 0, output: 'ok' })),
+  }))
+  assert.equal(manyShort.status, 'ok')
+  assert.equal(manyShort.commands.length, VERIFICATION_MAX_COMMANDS)
+  assert.ok(manyShort.notes.includes('省略 15 条'), `省略条数要写明，实际 notes：${manyShort.notes}`)
+  console.log(`C2 OK 验证记录上限生效（commands=${capped.commands.length}，输出 ${totalOutput} 字符，载荷 ${payload.length} 字符）`)
+}
+
 // ── D. 端到端：worker 报告带验证块 → 审核方收到结构化字段 → 返回历史可见 ────
 {
   const dir = await mkdtemp(join(tmpdir(), 'relay-v1-e2e-'))
@@ -171,6 +233,9 @@ try {
   assert.ok(!payload.worker_report.includes('relay-verification'), '验证块不应在 worker_report 里重复')
   assert.equal(out.history[0].verification.status, 'ok')
   assert.equal(out.history[0].verification.commands[0].command, 'node -e "process.exit(0)"')
+  assert.ok(!out.history[0].worker_report.includes('relay-verification'), '返回历史的报告正文不应重复包含验证块')
+  assert.ok(!out.answer.includes('relay-verification'), '最终 answer 不应重复包含验证块')
+  assert.ok(out.answer.includes('改动说明'), 'answer 仍保留报告正文')
   // 渲染文本与卡片投影都要带上验证记录
   const text = relay.output.render({}, out)[0].text
   assert.ok(text.includes('验证记录：1 条命令'), '渲染文本应展示验证记录摘要')

@@ -280,8 +280,66 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 一轮的结构化验证记录：执行者回传的命令、退出码与原始输出。
+     * missing 不渲染；invalid 显示格式错误；旧记录没有这个字段时不显示。
+     */
+    function VerificationBlock(props) {
+      const verification = props.verification
+      if (verification === null || verification === undefined || typeof verification !== 'object') return null
+      const status = str(verification.status)
+      if (status === 'missing') return null
+      const commands = Array.isArray(verification.commands) ? verification.commands : []
+      const notes = str(verification.notes)
+      const error = str(verification.error)
+      const invalid = status === 'invalid'
+      const textStyle = { color: C.text, lineHeight: 1.55, whiteSpace: 'pre-wrap', fontFamily: MONO, fontSize: 11.5 }
+      const boxStyle = {
+        color: C.text,
+        lineHeight: 1.55,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-all',
+        background: C.bgSoft,
+        border: `1px solid ${C.borderSoft}`,
+        borderRadius: 6,
+        padding: '6px 8px',
+        maxHeight: 180,
+        overflow: 'auto',
+        fontFamily: MONO,
+        fontSize: 11.5,
+      }
+      return h(
+        'div',
+        null,
+        h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 6, marginBottom: 3 } },
+          h('span', { style: { color: C.muted, fontSize: 11 } }, '验证命令'),
+          invalid ? h(Badge, { color: C.bad, borderColor: C.bad }, '格式非法') : null),
+        invalid
+          ? h('div', { style: { color: C.bad, fontSize: 11.5, lineHeight: 1.55 } }, error || '结构化验证记录格式非法')
+          : commands.length === 0
+            ? h('div', { style: { color: C.muted, fontSize: 11.5, lineHeight: 1.55 } }, '执行者声明未运行验证命令')
+            : h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              commands.map((item, index) => {
+                const exit = typeof item?.exit_code === 'number' ? item.exit_code : null
+                const exitColor = exit === 0 ? C.ok : exit === null ? C.warn : C.bad
+                return h(
+                  'div',
+                  { key: `verify-${index}`, style: { border: `1px solid ${C.borderSoft}`, borderRadius: 6, padding: '6px 8px' } },
+                  h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap', marginBottom: 3 } },
+                    h(Badge, { color: exitColor, borderColor: exitColor }, exit === null ? '无退出码' : `退出码 ${exit}`),
+                    h('span', { style: textStyle }, str(item?.command))),
+                  str(item?.output).length > 0 ? h('div', { style: boxStyle }, str(item.output)) : null,
+                )
+              }),
+            ),
+        notes.length > 0 ? h('div', { style: { color: C.muted, fontSize: 11, lineHeight: 1.55, marginTop: 3, whiteSpace: 'pre-wrap' } }, notes) : null,
+      )
+    }
+
+    /**
      * 一轮的卡片：默认一行摘要，点开看这一轮的实际工作情况。
-     * 展开后依次是：结论、执行者当轮用的模型、执行者报告全文、驳回问题、改动文件。
+     * 展开后依次是：结论、执行者当轮用的模型、执行者报告全文、验证记录、驳回问题、改动文件。
      */
     function RoundRow(props) {
       const row = props.row || {}
@@ -294,8 +352,10 @@ window.__ModuleLoader__.load({
       const reviewerRoute = str(row.reviewerRoute)
       const evidenceRound = num(row.evidenceRound) || 0
       const report = str(row.report)
+      const verification = row.verification
+      const hasVerification = verification !== null && verification !== undefined && typeof verification === 'object' && str(verification.status) !== 'missing'
       const { expanded, toggle } = useOpenState(props)
-      const expandable = issues.length > 0 || files.length > 0 || report.length > 0 || evidenceRound > 0
+      const expandable = issues.length > 0 || files.length > 0 || report.length > 0 || evidenceRound > 0 || hasVerification
 
       const head = h(
         'button',
@@ -393,6 +453,7 @@ window.__ModuleLoader__.load({
               ),
             )
             : null,
+          h(VerificationBlock, { verification }),
           issues.length > 0
             ? h(
               'ul',
@@ -914,6 +975,7 @@ window.__ModuleLoader__.load({
       const workerRoute = hasRow ? (str(row.workerRoute) || str(run.workerRoute)) : str(run.workerRoute)
       const reviewerRoute = hasRow ? (str(row.reviewerRoute) || str(run.reviewerRoute)) : str(run.reviewerRoute)
       const report = hasRow ? str(row.report) : ''
+      const verification = hasRow ? row.verification : undefined
       const summary = hasRow ? str(row.summary) : ''
       const open = props.open
       const onToggle = props.onToggle
@@ -1133,6 +1195,7 @@ window.__ModuleLoader__.load({
                 ),
               )
               : null,
+            h(VerificationBlock, { verification }),
             issues.length > 0
               ? h(
                 'ul',
