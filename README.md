@@ -61,6 +61,15 @@ pnpm add "git+https://github.com/liqihaoshuai/dsh-relay.git"
 
 调用 `relay` 即可，必填 `task`，建议写清 `acceptance`（逐条列可检查的条件）。
 
+### 先决定是否值得使用 relay
+
+relay 会额外派 worker 执行、再派 reviewer 审核，并由主模型负责协调和汇总，所以更适合复杂、多文件、高风险或需要独立审核的任务；简单任务使用它会增加调用成本和等待时间。
+
+调用后，插件会先问：
+
+- **使用 relay**：继续选择默认或自定义的 worker / reviewer；
+- **不使用 relay**：不启动任何 worker/reviewer，把任务交回主模型直接处理。
+
 ### 模型路由：用默认的，还是自己选
 
 插件默认使用 **DSH 账号自带**的两个模型，开箱即用：

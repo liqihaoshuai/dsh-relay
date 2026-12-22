@@ -276,14 +276,30 @@ try {
     console.log('9 OK 配置 confirmRoute=false → 不询问，直接默认路由')
   }
 
-  // ── 10. 默认路由值来自 config 的默认（DSH 账号自带模型）──
+  // ── 10. 选择不使用 relay → 不启动任何 worker/reviewer，交回主模型 ──
+  {
+    const st = fixture({
+      answers: [() => ({ 'relay-use': { selected: ['不使用 relay'] } })],
+    })
+    const out = await st.relay.execute({ task: '做点小事', acceptance: '简单完成', max_rounds: 1, workspace: dir }, exec(dir))
+    assert.equal(out.stopped_reason, 'relay-not-used')
+    assert.equal(out.route_choice, 'not-used')
+    assert.equal(st.workerCalls, 0)
+    assert.equal(st.reviewerRoutes.length, 0)
+    assert.ok(out.answer.includes('不要再次调用 relay'))
+    assert.ok(out.summary.includes('不使用 relay'))
+    console.log('10 OK 选择不使用 relay → 不派发，交回主模型')
+  }
+
+  // ── 11. 默认路由值来自 config 的默认（DSH 账号自带模型）──
   {
     assert.equal(ctxDefault.worker.provider, 'deepseek-account')
     assert.equal(ctxDefault.worker.model, 'deepseek-flash')
     assert.equal(ctxDefault.reviewer.provider, 'deepseek-account')
     assert.equal(ctxDefault.reviewer.model, 'deepseek-v4-pro')
     assert.equal(ctxDefault.humanReview.confirmRoute, true, '默认开启路由询问')
-    console.log('10 OK 默认路由与 confirmRoute 默认值正确')
+    assert.equal(ctxDefault.humanReview.confirmRelay, true, '默认开启是否使用 relay 询问')
+    console.log('11 OK 默认路由与 confirmRoute/confirmRelay 默认值正确')
   }
 } finally {
   await rm(dir, { recursive: true, force: true })

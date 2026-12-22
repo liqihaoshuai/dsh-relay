@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.5 — 2026-12-22
+
+**新增派发前的「是否使用 relay」选择。**
+
+- 调用 relay 后，先向用户说明：relay 会额外调用 worker 执行、reviewer 审核，适合复杂、多文件、高风险或需要独立审核的任务，简单任务会增加成本和等待时间。
+- 用户可选「使用 relay」或「不使用 relay」；选择不使用时不启动任何 worker/reviewer，工具结果明确交回主模型直接处理原任务。
+- 选择使用后，继续进入默认 / 自定义 worker 与 reviewer 的路由选择；原有确认清单和路由选择逻辑保持不变。
+- 增加配置项 `humanReview.confirmRelay`，默认开启；设为 false 可关闭这个询问。
+- 新停止原因 `relay-not-used`，新路由标记 `route_choice: not-used`。
+
+测试：扩展 `test/smoke-route-choice.mjs`，覆盖用户选择不使用 relay、不派发子模型、交回主模型的行为；npm test 全套通过。
+
 ## 1.0.3 — 2026-12-16
 
 **模型路由改为「默认或自己选」：调用 relay 没指定 worker / reviewer 时，对话里会问用户。**
