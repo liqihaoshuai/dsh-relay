@@ -156,7 +156,7 @@ function fixture(options = {}) {
       },
     },
   }
-  mod.apply(ctx, { workspaceScan: { enabled: true }, humanReview: { escalateAfter: 0, confirmBeforeStart: false } })
+  mod.apply(ctx, { workspaceScan: { enabled: true }, humanReview: { escalateAfter: 0, confirmBeforeStart: false, confirmRelay: false } })
   return { relay: state.registered.find((d) => d.name === 'relay'), state }
 }
 
@@ -397,7 +397,7 @@ const exec = () => ({
       },
     },
   }
-  mod.apply(ctx, { workspaceScan: { enabled: true }, humanReview: { escalateAfter: 0, confirmBeforeStart: false } })
+  mod.apply(ctx, { workspaceScan: { enabled: true }, humanReview: { escalateAfter: 0, confirmBeforeStart: false, confirmRelay: false } })
   const relay = state.registered.find((d) => d.name === 'relay')
   const out = await relay.execute({
     task: '改项目', acceptance: '有改动', max_rounds: 2,

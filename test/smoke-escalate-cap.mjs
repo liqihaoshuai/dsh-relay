@@ -19,6 +19,7 @@ function fixture(config, answers) {
     tools: { register(def) { state.registered.push(def); return () => {} } },
     get: (name) => (name === 'userQuestions' ? {
       async ask(request) {
+        if (request.questions[0].id === 'relay-use') return { answers: [{ id: 'relay-use', selected: ['使用 relay'] }] }
         state.questions.push(request)
         const next = state.queue.shift()
         if (next === undefined) throw new Error('no more answers')

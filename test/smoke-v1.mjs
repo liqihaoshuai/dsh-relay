@@ -17,6 +17,18 @@ const {
 const {
   VERIFICATION_MAX_COMMANDS, VERIFICATION_MAX_TOTAL_CHARS, VERIFICATION_MAX_OUTPUT_CHARS,
 } = await import('../lib/evidence.js')
+const { clip, normalizeVerdict } = await import('../lib/text.js')
+
+// ── 0. 边界：截断不能因负零回退成整段文本，审核矛盾不能误判通过 ─────────────
+{
+  for (const limit of [0, 1, 2, 3, 4, 10]) assert.ok(clip('x'.repeat(100), limit).length <= limit)
+  const contradictory = normalizeVerdict({ passed: true, evidence_gap: true, evidence_needed: ['a.txt'], issues: [] }, '{}')
+  assert.equal(contradictory.passed, false)
+  assert.equal(contradictory.evidenceGap, true)
+  const invalid = normalizeVerdict({ passed: 'yes', issues: [] }, '{}')
+  assert.equal(invalid.invalid, true)
+  console.log('0 OK 截断预算与审核结论边界')
+}
 
 // ── A. 默认路由 ─────────────────────────────────────────────────────────────
 {
@@ -122,6 +134,8 @@ try {
   const nullExit = extractVerificationEvidence(block({ commands: [{ command: 'killed', exit_code: null, output: 'terminated' }] }))
   assert.equal(nullExit.status, 'ok')
   assert.equal(nullExit.commands[0].exit_code, null)
+  const tight = extractVerificationEvidence(block({ commands: [4000, 4000, 4000, 3999, 50000].map((size) => ({ command: 'x', exit_code: 0, output: 'x'.repeat(size) })) }))
+  assert.equal(tight.commands.reduce((sum, item) => sum + item.output.length, 0), VERIFICATION_MAX_TOTAL_CHARS)
 
   // 载荷里必须原样带上结构化验证记录
   const payload = JSON.parse(reviewerPayload({

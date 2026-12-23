@@ -36,6 +36,9 @@ function fixture(options = {}) {
       ? {
         async ask(request) {
           state.askRequests.push(request)
+          if (request.questions.length === 1 && request.questions[0].id === 'relay-use') {
+            return { answers: [{ id: 'relay-use', selected: [options.useRelay ?? '使用 relay'] }] }
+          }
           const next = state.queue.shift()
           if (next === undefined) return { answers: [] }
           const map = next(request)
@@ -46,6 +49,7 @@ function fixture(options = {}) {
     systemPrompt: { section() {}, getSectionOrder() { return 1 }, getContextOrder() { return 1 } },
     llm: {
       async resolveCallConfig(c) {
+        state.checked = true
         if (c.provider === 'nosuch') throw new Error(`no adapter for "${c.provider}"`)
         return c
       },
@@ -113,16 +117,16 @@ try {
       })],
     })
     const out = await state.relay.execute({ task: '做点事', acceptance: '有产出', max_rounds: 1, workspace: dir }, exec(dir))
-    const firstAsk = state.askRequests[0]
-    assert.ok(firstAsk !== undefined, '应发出确认询问')
-    const routeQuestion = firstAsk.questions.find((q) => q.id === 'relay-route')
+    assert.deepEqual(state.askRequests.map(r => r.questions.map(q => q.id)), [
+      ['relay-use'], ['relay-route', 'relay-dispatch', 'relay-human', 'relay-acceptance'],
+    ])
+    const routeQuestion = state.askRequests[1].questions[0]
     assert.ok(routeQuestion !== undefined, '没写路由时必须有「模型路由」问题')
     assert.equal(routeQuestion.options.length, 2)
     assert.ok(routeQuestion.options.some((o) => o.label.startsWith('使用默认路由')))
     assert.ok(routeQuestion.options.some((o) => o.label.startsWith('自定义路由')))
     assert.ok(routeQuestion.detail.includes('worker（执行）'), '要说明默认执行者')
     assert.ok(routeQuestion.detail.includes('reviewer（审核）'), '要说明默认审核者')
-    assert.equal(state.askRequests.length, 1, '路由选择与确认清单合并在同一次询问里（一次弹出）')
     assert.equal(out.route_choice, 'default')
     assert.equal(out.worker_route, 'deepseek-account/deepseek-flash')
     assert.equal(out.reviewer_route, 'deepseek-account/deepseek-v4-pro')
@@ -230,7 +234,7 @@ try {
       worker: { provider: 'yg', model: 'gpt-6.1-sol' },
       reviewer: { provider: 'other', model: 'strong-model' },
     }, exec(dir))
-    const qs = st.askRequests[0].questions
+    const qs = st.askRequests[1].questions
     assert.ok(!qs.some((q) => q.id === 'relay-route'), '两个路由都已指定时不应再问路由')
     assert.equal(out.route_choice, 'caller')
     assert.equal(out.worker_route, 'yg/gpt-6.1-sol')
@@ -267,7 +271,7 @@ try {
   // ── 9. 关掉 confirmRoute（配置项）→ 不询问，直接用默认路由 ──
   {
     const st = fixture({
-      config: { humanReview: { confirmRoute: false, confirmBeforeStart: false } },
+      config: { humanReview: { confirmRoute: false, confirmBeforeStart: false, confirmRelay: false } },
     })
     const out = await st.relay.execute({ task: '做点事', acceptance: '有产出', max_rounds: 1, workspace: dir }, exec(dir))
     assert.equal(st.askRequests.length, 0, 'confirmRoute=false 且 confirmBeforeStart=false 时不问')
@@ -278,10 +282,14 @@ try {
 
   // ── 10. 选择不使用 relay → 不启动任何 worker/reviewer，交回主模型 ──
   {
-    const st = fixture({
-      answers: [() => ({ 'relay-use': { selected: ['不使用 relay'] } })],
-    })
+    const st = fixture({ useRelay: '不使用 relay' })
     const out = await st.relay.execute({ task: '做点小事', acceptance: '简单完成', max_rounds: 1, workspace: dir }, exec(dir))
+    assert.deepEqual(st.askRequests.map(r => r.questions.map(q => q.id)), [['relay-use']])
+    assert.ok(!st.checked)
+    assert.equal(out.rounds, 0)
+    assert.deepEqual(out.history, [])
+    assert.equal(st.relay.output.render({}, out)[0].text, out.answer)
+    assert.equal(st.relay.output.presentationMeta({}, out).stopped, 'relay-not-used')
     assert.equal(out.stopped_reason, 'relay-not-used')
     assert.equal(out.route_choice, 'not-used')
     assert.equal(st.workerCalls, 0)

@@ -53,6 +53,9 @@ window.__ModuleLoader__.load({
       'max-rounds': '轮次用尽',
       'no-progress': '连续无进展',
       aborted: '已中断',
+      'relay-not-used': '未使用 relay',
+      'invalid-review': '审核结果无效',
+      'confirmation-missing': '未获得确认',
     }
 
     /** 安全取字符串。 */
@@ -513,6 +516,7 @@ window.__ModuleLoader__.load({
       const isError = block !== undefined && block !== null && block.isError === true
 
       const stopped = meta === undefined ? '' : str(meta.stopped)
+      if (phase === 'result' && !isError && stopped === 'relay-not-used') return null
       const passed = meta !== undefined && meta.passed === true
       const rounds = meta === undefined ? 0 : (num(meta.rounds) || 0)
       const worker = meta === undefined ? '' : str(meta.worker)
@@ -525,7 +529,8 @@ window.__ModuleLoader__.load({
 
       const running = phase !== 'result'
       const hasMeta = meta !== undefined
-      const stateColor = isError ? C.bad : running ? C.running : !hasMeta ? C.muted : passed ? C.ok : C.bad
+      const neutralStop = ['human-accepted', 'human-stopped', 'handoff-to-caller', 'declined', 'relay-not-used', 'confirmation-missing'].includes(stopped)
+      const stateColor = isError ? C.bad : running ? C.running : !hasMeta ? C.muted : passed ? C.ok : neutralStop ? C.warn : C.bad
 
       const title = running
         ? 'relay · 派活并审核中'
@@ -533,7 +538,13 @@ window.__ModuleLoader__.load({
           ? 'relay · 执行失败'
           : !hasMeta
             ? 'relay · 已完成'
-            : `relay · ${rounds} 轮${passed ? '通过' : '未通过'}`
+            : stopped === 'human-accepted'
+              ? `relay · ${rounds} 轮人工接收`
+              : stopped === 'handoff-to-caller'
+                ? `relay · ${rounds} 轮主模型接手`
+                : stopped === 'confirmation-missing'
+                  ? 'relay · 未获得确认'
+                  : `relay · ${rounds} 轮${passed ? '通过' : '未通过'}`
 
       const routeLine = worker.length > 0 || reviewer.length > 0
         ? h(
@@ -743,6 +754,7 @@ window.__ModuleLoader__.load({
         if (node === undefined || node === null || node.kind !== 'tool-call') continue
         const root = node.data && node.data.root
         if (root === undefined || root === null || root.name !== KEY) continue
+        if (!root.isError && readMeta(root)?.stopped === 'relay-not-used') continue
         calls.push({ key, anchorSeq: num(node.anchorSeq) || 0, root })
       }
       calls.sort((left, right) => left.anchorSeq - right.anchorSeq)
@@ -967,6 +979,8 @@ window.__ModuleLoader__.load({
       const row = run.row || {}
       const hasRow = run.row !== undefined
       const passed = hasRow && row.passed === true
+      const stopped = hasRow ? str(row.stopped) : ''
+      const scanStatus = hasRow ? str(row.scanStatus) : ''
       const score = hasRow ? num(row.score) : undefined
       const changes = hasRow ? (num(row.changeCount) || 0) : 0
       const issues = hasRow && Array.isArray(row.issues) ? row.issues : []
@@ -981,16 +995,21 @@ window.__ModuleLoader__.load({
       const onToggle = props.onToggle
       const messages = Array.isArray(props.messages) ? props.messages : []
 
-      const color = run.failed ? C.bad : run.running ? C.running : !hasRow ? C.muted : passed ? C.ok : C.bad
+       const neutral = ['human-accepted', 'human-stopped', 'handoff-to-caller', 'declined', 'relay-not-used', 'confirmation-missing'].includes(stopped)
+       const color = run.failed ? C.bad : run.running ? C.running : !hasRow ? C.muted : passed ? C.ok : neutral ? C.warn : C.bad
       const stateText = run.failed
         ? '执行失败'
         : run.running
           ? '运行中'
           : !hasRow
             ? '无审核记录'
-            : passed
-              ? '通过'
-              : '驳回'
+             : stopped === 'human-accepted'
+               ? '人工接收'
+               : stopped === 'handoff-to-caller'
+                 ? '主模型接手'
+                 : passed
+                   ? '通过'
+                   : '驳回'
       const modelName = workerRoute.length > 0 ? workerRoute.split('/').pop() : str(run.modelName, 'worker')
       const time = str(run.time)
 
@@ -1057,7 +1076,7 @@ window.__ModuleLoader__.load({
           }, oneLine(str(run.task), 80)),
           h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11, whiteSpace: 'nowrap' } },
             // 没有该轮数据时不能写「无改动」——那是把「不知道」说成了「没改」。
-            !hasRow ? '' : changes > 0 ? `${changes} 个文件` : '无文件改动'),
+            !hasRow ? '' : scanStatus === 'disabled' ? '未检查文件改动' : scanStatus === 'partial' ? '文件检查不完整' : changes > 0 ? `${changes} 个文件` : '无文件改动'),
           time.length > 0
             ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11 } }, time)
             : null,

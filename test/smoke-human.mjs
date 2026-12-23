@@ -37,9 +37,11 @@ function fixture(options) {
     queue: [...(options.answers ?? [])],
     workerCalls: 0,
     reviewerCalls: 0,
+    reviewerPayloads: [],
   }
   const userQuestions = {
     async ask(request) {
+      if (request.questions[0].id === 'relay-use') return { answers: answersOf(answer('relay-use', '使用 relay')) }
       state.questions.push(request)
       const next = state.queue.shift()
       if (next === undefined) throw new Error('夹具里没有更多答案了')
@@ -57,8 +59,9 @@ function fixture(options) {
       async resolveCallConfig(c) { return c },
       listProviders: () => [],
       listModels: () => [],
-      async *stream() {
+      async *stream(options) {
         state.reviewerCalls += 1
+        state.reviewerPayloads.push(JSON.parse(options.messages[0].content[0].text))
         yield {
           type: 'text-delta',
           text: JSON.stringify({
@@ -117,6 +120,7 @@ function fixture(options) {
   const out = await st.relay.execute({ task: '写说明', acceptance: '旧的验收标准', max_rounds: 1 }, exec())
   console.log('B', JSON.stringify({ rounds: out.rounds, acceptance: out.human.acceptanceFinal, mode: out.human.mode, reviewer: st.reviewerCalls }))
   if (out.human.acceptanceFinal !== '必须给出两句话的技术说明') throw new Error('B: 验收标准没有被改写')
+  if (st.reviewerPayloads[0]?.acceptance_criteria !== '必须给出两句话的技术说明') throw new Error('B: reviewer 没收到改写后的验收标准')
   if (out.human.mode !== 'off') throw new Error(`B: 期望 off，实际 ${out.human.mode}`)
   if (out.human.confirmed !== true) throw new Error('B: confirmed 应为 true')
   if (st.reviewerCalls === 0) throw new Error('B: 应该真的跑完一轮审核')
@@ -156,8 +160,8 @@ function fixture(options) {
   const st = fixture({ answers: [() => { throw new Error('channel closed') }] })
   const out = await st.relay.execute({ task: '跑一下', acceptance: '有产出', max_rounds: 1 }, exec())
   console.log('D', JSON.stringify({ stopped: out.stopped_reason, worker: st.workerCalls, available: out.human.available }))
-  if (st.workerCalls !== 1) throw new Error('D: 问不到人也应该照常派活')
-  if (out.stopped_reason !== 'max-rounds') throw new Error(`D: 期望 max-rounds，实际 ${out.stopped_reason}`)
+  if (st.workerCalls !== 0) throw new Error('D: 未取得派发确认时不应启动子模型')
+  if (out.stopped_reason !== 'relay-not-used') throw new Error(`D: 期望 relay-not-used，实际 ${out.stopped_reason}`)
   if (out.human.available !== true) throw new Error('D: 服务在，只是这次调用失败')
   console.log('SCENARIO-D OK')
 }

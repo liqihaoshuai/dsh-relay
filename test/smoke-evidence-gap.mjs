@@ -104,7 +104,7 @@ function fixture(options = {}) {
     workspaceScan: { enabled: true },
     // 本套用例显式指定执行者路由，避免依赖默认路由（默认值见 smoke-defaults.mjs）。
     worker: { provider: 'yg', model: 'gpt-6.1-sol' },
-    humanReview: { escalateAfter: options.escalateAfter ?? 0, confirmBeforeStart: false },
+    humanReview: { escalateAfter: options.escalateAfter ?? 0, confirmBeforeStart: false, confirmRelay: false },
   })
   return { relay: state.registered.find((def) => def.name === 'relay'), state }
 }

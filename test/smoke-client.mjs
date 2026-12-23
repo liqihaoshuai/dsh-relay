@@ -291,6 +291,13 @@ if (!emptyFlat.includes('本会话还没有子模型调用')) {
   process.exitCode = 1
 }
 
+{
+  const root = { ...relayCallNode.data.root, meta: { kind: 'relay', stopped: 'relay-not-used', passed: false, rounds: 0, rounds_detail: [] } }
+  assert.equal(RelayView({ phase: 'result', block: root, useDisclosure: makeUseDisclosure(true) }), null)
+  const snapshot = makeChatSnapshot({ skip: { ...relayCallNode, data: { root } } })
+  assert.ok(JSON.stringify(expand(WorkflowView({ useChat: fakeUseChat(snapshot), sessionId: 's1' }))).includes('本会话还没有子模型调用'))
+}
+
 // ---- 文案检查：展开态里必须有轮次与 issue ------------------------------------
 /** 把树完全展开成静态结构（函数组件全部求值），再序列化成字符串。 */
 function expand(node) {

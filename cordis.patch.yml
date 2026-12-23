@@ -52,6 +52,8 @@
           # 调用 relay 时没有指定 worker / reviewer 时，在对话里询问：用默认路由，还是用户自己选。
           # 设为 false 可关闭这个询问（直接使用默认路由）。
           confirmRoute: true
+          # 是否先询问这次是否值得使用 relay。选择不使用或无法取得确认时不派发子模型。
+          confirmRelay: true
           # 被连续驳回这么多轮之后，把「继续 / 别再跑了 / 改成这样」交给人决定。
           # 0 表示关掉这个节点；上限 6（和 maxRounds 一致）。
           escalateAfter: 3
