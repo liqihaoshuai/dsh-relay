@@ -4,7 +4,7 @@
 //   B. 工作区指纹含内容哈希：同大小、同秒写入的改动也能检测到。
 //   C. 结构化验证记录：worker 报告末尾的标记块被解析、校验并原样送进审核载荷与返回历史。
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, rm, utimes } from 'node:fs/promises'
+import { mkdtemp, writeFile, rm, utimes, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -68,6 +68,33 @@ const { clip, normalizeVerdict } = await import('../lib/text.js')
   const pickedDefault = resolveRoute({}, { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: '' }, parent)
   assert.equal(pickedDefault.provider, 'deepseek-account')
   assert.equal(pickedDefault.model, 'deepseek-flash')
+  // DSH 0.4.0-rc.1：优先读取 parent.model.current() 的实时选择，旧 requestHeader 只作回退。
+  const currentParent = {
+    model: { current: () => ({ provider: 'current-provider', model: 'current-model', reasoningEffort: 'high' }) },
+    session: { requestHeader: () => ({ config: { provider: 'stale-provider', model: 'stale-model', reasoningEffort: 'low' } }) },
+  }
+  const pickedCurrent = resolveRoute({}, { provider: '', model: '', reasoningEffort: '' }, currentParent)
+  assert.equal(pickedCurrent.provider, 'current-provider')
+  assert.equal(pickedCurrent.model, 'current-model')
+  assert.equal(pickedCurrent.reasoningEffort, 'high')
+  const fallbackParent = {
+    model: { current: () => undefined },
+    session: { requestHeader: () => ({ config: { provider: 'legacy-provider', model: 'legacy-model' } }) },
+  }
+  const pickedLegacy = resolveRoute({}, { provider: '', model: '', reasoningEffort: '' }, fallbackParent)
+  assert.equal(pickedLegacy.provider, 'legacy-provider')
+  assert.equal(pickedLegacy.model, 'legacy-model')
+  const brokenCurrentParent = {
+    model: { current: () => { throw new Error('not ready') } },
+    session: { requestHeader: () => ({ config: { provider: 'fallback-provider', model: 'fallback-model' } }) },
+  }
+  const pickedFallback = resolveRoute({}, { provider: '', model: '', reasoningEffort: '' }, brokenCurrentParent)
+  assert.equal(pickedFallback.provider, 'fallback-provider')
+  assert.equal(pickedFallback.model, 'fallback-model')
+  // 兼容声明：必须覆盖 DSH 0.4.0-rc.1，同时保留 0.3.x。
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(pkg.engines.dsh.includes('^0.4.0-rc.1'), 'engines.dsh 必须覆盖 0.4.0-rc.1')
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], pkg.engines.dsh, 'peerDependencies 与 engines 保持一致')
   console.log('A OK 默认路由为 DSH 账号自带模型，显式配置优先，半覆盖不跨来源拼对')
 }
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.7 — 2026-12-28
+
+**兼容 DSH 0.4.0-rc.1。**
+
+- 更新 `engines.dsh` 与 `@deepseek-ai/dsh` peer 依赖范围：`>=0.2.2-0 <0.4.0-0 || ^0.4.0-rc.1`，允许在 0.4.0-rc.1 及后续 0.4.x 中加载，不再被插件管理器按版本范围拒绝。
+- 适配 0.4.0 的 Agent 模型选择接口：`resolveRoute` 优先读取 `parent.model.current()` 的实时 provider/model/reasoningEffort；没有该接口的旧宿主（0.2.x/0.3.x）继续回退到 `session.requestHeader()`，保持向后兼容。
+- 按 0.4.0-rc.1 安装包逐项核对：`ctx.tools.register` 工具定义与 schema 子集校验、`ctx.llm.stream`/`resolveCallConfig`、`ctx.subagents.startActivation`（`delivery: 'caller'`、`maxDepth`、`agentOptions`、`cwd`）、`ctx.userQuestions.ask`、`ctx.systemPrompt.section` 与 `tool.call.toolview` / `conversation.view` 客户端槽位均保持兼容；relay 未使用 0.4.0 移除的 `agentCarrier`、`parentAgentOptionsForDelegation`、结构化子代理输出协议或已废弃的工具选择器。
+- 新增回归断言：`parent.model.current()` 优先、旧 `requestHeader()` 回退、实时读取异常时回退，以及兼容范围覆盖 0.4.0-rc.1。
+
+测试：`npm test` 全套通过。
+
 ## 1.0.6 — 2026-12-23
 
 **稳定性修复：确认流程、审核结论、证据预算和结果状态。**
