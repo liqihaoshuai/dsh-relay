@@ -56,6 +56,9 @@ window.__ModuleLoader__.load({
       'relay-not-used': '未使用 relay',
       'invalid-review': '审核结果无效',
       'confirmation-missing': '未获得确认',
+      'subtask-failed': '分片未全部通过',
+      'integration-rejected': '集成审核未通过',
+      'scope-violation': '存在范围外改动',
     }
 
     /** 安全取字符串。 */
@@ -355,6 +358,7 @@ window.__ModuleLoader__.load({
       const reviewerRoute = str(row.reviewerRoute)
       const evidenceRound = num(row.evidenceRound) || 0
       const report = str(row.report)
+      const subtaskId = str(row.subtaskId)
       const verification = row.verification
       const hasVerification = verification !== null && verification !== undefined && typeof verification === 'object' && str(verification.status) !== 'missing'
       const { expanded, toggle } = useOpenState(props)
@@ -390,7 +394,9 @@ window.__ModuleLoader__.load({
             background: passed ? C.ok : C.bad,
           },
         }),
-        h('span', { style: { flex: '0 0 auto', fontWeight: 600, color: C.text } }, `第 ${num(row.round) ?? props.index + 1} 轮`),
+        h('span', { style: { flex: '0 0 auto', fontWeight: 600, color: C.text } }, subtaskId === 'integration'
+          ? '最终集成审核'
+          : subtaskId ? `分片 ${subtaskId} · 第 ${num(row.round) ?? props.index + 1} 轮` : `第 ${num(row.round) ?? props.index + 1} 轮`),
         h('span', { style: { flex: '0 0 auto', color: passed ? C.ok : C.bad } }, passed ? '通过' : '驳回'),
         score !== undefined
           ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO } }, `${score} 分`)
@@ -849,6 +855,9 @@ window.__ModuleLoader__.load({
       for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
         const call = calls[callIndex]
         const meta = readMeta(call.root)
+        const subtaskTasks = meta !== undefined && meta !== null && meta.subtaskTasks !== null && typeof meta.subtaskTasks === 'object'
+          ? meta.subtaskTasks
+          : {}
         const rows = meta !== undefined && Array.isArray(meta.rounds_detail) ? meta.rounds_detail : []
         const task = argText(call.root && call.root.args, 'task')
         const time = clock(call.root && call.root.time)
@@ -867,6 +876,7 @@ window.__ModuleLoader__.load({
             time,
             root: call.root,
             row: undefined,
+            subtaskId: '',
             label: '',
             sessionId: '',
             workerRoute: parentWorker,
@@ -880,11 +890,16 @@ window.__ModuleLoader__.load({
         for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
           const row = rows[rowIndex]
           const round = num(row && row.round) ?? rowIndex + 1
+          const subtaskId = str(row && row.subtaskId)
+          const subtaskTask = subtaskId.length > 0 && typeof subtaskTasks[subtaskId] === 'string' ? subtaskTasks[subtaskId] : ''
+          const rowTask = subtaskId === 'integration' ? '最终集成审核' : (subtaskTask.length > 0 ? subtaskTask : task)
           // 新记录有 workerRoute；旧记录没有，退回整次派活的 worker 路由。
           const route = str(row && row.workerRoute) || parentWorker
           const reviewerRoute = str(row && row.reviewerRoute) || parentReviewer
           const model = route.length > 0 ? route.split('/').pop() : ''
-          const guessLabel = model.length > 0 ? `${model} · relay 第${round}轮` : ''
+          const guessLabel = model.length > 0 && subtaskId !== 'integration'
+            ? (subtaskId.length > 0 ? `${model} · relay 分片${subtaskId} 第${round}轮` : `${model} · relay 第${round}轮`)
+            : ''
           if (guessLabel.length > 0) {
             if (relayByLabel[guessLabel] === undefined) relayByLabel[guessLabel] = []
             relayByLabel[guessLabel].push(relayRuns.length)
@@ -894,7 +909,8 @@ window.__ModuleLoader__.load({
             callKey: call.key,
             callIndex,
             round,
-            task,
+            subtaskId,
+            task: rowTask,
             time,
             root: call.root,
             row,
@@ -939,6 +955,7 @@ window.__ModuleLoader__.load({
             callKey: matched === undefined ? '' : matched.callKey,
             callIndex: matched === undefined ? 0 : matched.callIndex,
             round: matched === undefined ? 0 : matched.round,
+            subtaskId: matched === undefined ? '' : str(matched.subtaskId),
             task: matched === undefined ? (label || entry.name || entry.id) : matched.task,
             time: matched === undefined ? '' : matched.time,
             root: matched === undefined ? undefined : matched.root,
@@ -978,6 +995,12 @@ window.__ModuleLoader__.load({
       const run = props.run
       const row = run.row || {}
       const hasRow = run.row !== undefined
+      const subtaskId = str(run.subtaskId)
+      const stageText = subtaskId === 'integration'
+        ? '最终集成审核'
+        : subtaskId.length > 0
+          ? `分片 ${subtaskId} · 第 ${run.round} 轮`
+          : run.round > 0 ? `第 ${run.round} 轮` : ''
       const passed = hasRow && row.passed === true
       const stopped = hasRow ? str(row.stopped) : ''
       const scanStatus = hasRow ? str(row.scanStatus) : ''
@@ -1057,15 +1080,16 @@ window.__ModuleLoader__.load({
             },
           }),
           h('span', { style: { flex: '0 0 auto', fontWeight: 600, whiteSpace: 'nowrap', fontFamily: MONO } }, modelName),
-          run.round > 0
+          stageText.length > 0
             ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11, whiteSpace: 'nowrap' } },
-              `第 ${run.round} 轮`)
+              stageText)
             : null,
           h('span', { style: { flex: '0 0 auto', color, fontWeight: 600, whiteSpace: 'nowrap' } }, stateText),
           score !== undefined
             ? h('span', { style: { flex: '0 0 auto', color: C.muted, fontFamily: MONO, fontSize: 11 } }, `${score} 分`)
             : null,
           h('span', {
+            title: str(run.task),
             style: {
               flex: '1 1 auto',
               color: C.muted,
@@ -1160,7 +1184,8 @@ window.__ModuleLoader__.load({
               ? h(
                 'div',
                 null,
-                h('div', { style: { color: C.muted, fontSize: 11, marginBottom: 3 } }, '派给这个子模型的任务'),
+                h('div', { style: { color: C.muted, fontSize: 11, marginBottom: 3 } },
+                  subtaskId === 'integration' ? '集成审核材料' : subtaskId.length > 0 ? `分片 ${subtaskId} 的任务` : '派给这个子模型的任务'),
                 h(
                   'div',
                   {
@@ -1421,10 +1446,475 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ------------------------------------------------------------ 设置页 */
+
+    const SETTINGS_DEFAULTS = {
+      maxRounds: '3',
+      worker: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: '' },
+      reviewer: { provider: 'deepseek-account', model: 'deepseek-v4-pro', reasoningEffort: 'high' },
+      parallel: { enabled: false, maxWorkers: '2' },
+      humanReview: { confirmBeforeStart: true, confirmRoute: true, confirmRelay: true, escalateAfter: '3' },
+      workspaceScan: { enabled: true, maxFiles: '4000', maxDepth: '8' },
+    }
+
+    function settingsString(value, fallback) {
+      return typeof value === 'string' ? value : fallback
+    }
+
+    function settingsNumberString(value, fallback) {
+      return typeof value === 'number' && Number.isFinite(value) ? String(value) : fallback
+    }
+
+    function settingsGroup(value, key) {
+      const child = value && typeof value === 'object' ? value[key] : undefined
+      return child && typeof child === 'object' ? child : {}
+    }
+
+    /** 把 ConfigForm snapshot 里的已解析值转成表单草稿（数字先保留字符串，方便输入）。 */
+    function readSettingsDraft(value) {
+      const v = value && typeof value === 'object' ? value : {}
+      const w = settingsGroup(v, 'worker')
+      const r = settingsGroup(v, 'reviewer')
+      const p = settingsGroup(v, 'parallel')
+      const hr = settingsGroup(v, 'humanReview')
+      const ws = settingsGroup(v, 'workspaceScan')
+      return {
+        maxRounds: settingsNumberString(v.maxRounds, SETTINGS_DEFAULTS.maxRounds),
+        worker: {
+          provider: settingsString(w.provider, SETTINGS_DEFAULTS.worker.provider),
+          model: settingsString(w.model, SETTINGS_DEFAULTS.worker.model),
+          reasoningEffort: settingsString(w.reasoningEffort, SETTINGS_DEFAULTS.worker.reasoningEffort),
+        },
+        reviewer: {
+          provider: settingsString(r.provider, SETTINGS_DEFAULTS.reviewer.provider),
+          model: settingsString(r.model, SETTINGS_DEFAULTS.reviewer.model),
+          reasoningEffort: settingsString(r.reasoningEffort, SETTINGS_DEFAULTS.reviewer.reasoningEffort),
+        },
+        parallel: {
+          enabled: p.enabled === true,
+          maxWorkers: settingsNumberString(p.maxWorkers, SETTINGS_DEFAULTS.parallel.maxWorkers),
+        },
+        humanReview: {
+          confirmBeforeStart: hr.confirmBeforeStart !== false,
+          confirmRoute: hr.confirmRoute !== false,
+          confirmRelay: hr.confirmRelay !== false,
+          escalateAfter: settingsNumberString(hr.escalateAfter, SETTINGS_DEFAULTS.humanReview.escalateAfter),
+        },
+        workspaceScan: {
+          enabled: ws.enabled !== false,
+          maxFiles: settingsNumberString(ws.maxFiles, SETTINGS_DEFAULTS.workspaceScan.maxFiles),
+          maxDepth: settingsNumberString(ws.maxDepth, SETTINGS_DEFAULTS.workspaceScan.maxDepth),
+        },
+      }
+    }
+
+    function parseSettingsInteger(value, label, min, max, problems) {
+      const text = String(value === undefined || value === null ? '' : value).trim()
+      const n = Number(text)
+      if (!Number.isInteger(n) || n < min || n > max) {
+        problems.push(`${label} 必须是 ${min}–${max} 的整数`)
+        return undefined
+      }
+      return n
+    }
+
+    function buildSettingsOps(draft, initial) {
+      const problems = []
+      const ops = []
+      const set = (path, value) => ops.push({ op: 'set', path, value })
+      const text = (value) => String(value === undefined || value === null ? '' : value).trim()
+
+      const maxRounds = parseSettingsInteger(draft.maxRounds, '最大轮次', 1, 6, problems)
+      if (maxRounds !== undefined && String(maxRounds) !== String(initial.maxRounds)) set(['maxRounds'], maxRounds)
+
+      for (const role of ['worker', 'reviewer']) {
+        const current = draft[role]
+        const base = initial[role]
+        for (const field of ['provider', 'model', 'reasoningEffort']) {
+          const next = text(current[field])
+          if ((field === 'provider' || field === 'model') && next.length === 0) {
+            problems.push(`${role}.${field} 不能为空`)
+            continue
+          }
+          if (next !== text(base[field])) set([role, field], next)
+        }
+      }
+
+      if (draft.parallel.enabled !== initial.parallel.enabled) set(['parallel', 'enabled'], draft.parallel.enabled)
+      const maxWorkers = parseSettingsInteger(draft.parallel.maxWorkers, '最大并行数', 1, 4, problems)
+      if (maxWorkers !== undefined && String(maxWorkers) !== String(initial.parallel.maxWorkers)) set(['parallel', 'maxWorkers'], maxWorkers)
+      if (draft.parallel.enabled === true && draft.workspaceScan.enabled !== true) {
+        problems.push('开启并行分片需要同时启用工作区指纹比对')
+      }
+
+      for (const field of ['confirmBeforeStart', 'confirmRoute', 'confirmRelay']) {
+        if (draft.humanReview[field] !== initial.humanReview[field]) set(['humanReview', field], draft.humanReview[field])
+      }
+      const escalateAfter = parseSettingsInteger(draft.humanReview.escalateAfter, '升级阈值', 0, 6, problems)
+      if (escalateAfter !== undefined && String(escalateAfter) !== String(initial.humanReview.escalateAfter)) {
+        set(['humanReview', 'escalateAfter'], escalateAfter)
+      }
+
+      if (draft.workspaceScan.enabled !== initial.workspaceScan.enabled) set(['workspaceScan', 'enabled'], draft.workspaceScan.enabled)
+      const maxFiles = parseSettingsInteger(draft.workspaceScan.maxFiles, '最大扫描文件数', 200, 20000, problems)
+      if (maxFiles !== undefined && String(maxFiles) !== String(initial.workspaceScan.maxFiles)) set(['workspaceScan', 'maxFiles'], maxFiles)
+      const maxDepth = parseSettingsInteger(draft.workspaceScan.maxDepth, '最大扫描深度', 1, 24, problems)
+      if (maxDepth !== undefined && String(maxDepth) !== String(initial.workspaceScan.maxDepth)) set(['workspaceScan', 'maxDepth'], maxDepth)
+
+      return { ops, problems }
+    }
+
+    const settingsInputStyle = {
+      boxSizing: 'border-box',
+      width: '100%',
+      height: 30,
+      padding: '0 9px',
+      borderRadius: 6,
+      border: '1px solid var(--dsw-alias-border-l1)',
+      background: 'var(--dsw-alias-bg-layer-2)',
+      color: 'var(--dsw-alias-label-primary)',
+      font: 'inherit',
+      fontSize: 12.5,
+    }
+
+    function catalogGroups(catalog) {
+      return catalog && Array.isArray(catalog.groups)
+        ? catalog.groups.filter((group) => group && typeof group.id === 'string')
+        : []
+    }
+
+    function providerOptions(catalog, current) {
+      const options = catalogGroups(catalog).map((group) => ({
+        value: group.id,
+        label: group.name && group.name !== group.id ? `${group.name}（${group.id}）` : group.id,
+      }))
+      if (current && !options.some((option) => option.value === current)) {
+        options.unshift({ value: current, label: `${current}（当前值）` })
+      }
+      return options.length > 0 ? options : [{ value: current || '', label: current || '暂无可用 provider' }]
+    }
+
+    function modelOptions(catalog, provider, current) {
+      const group = catalogGroups(catalog).find((item) => item.id === provider)
+      const models = group && Array.isArray(group.models) ? group.models : []
+      const options = models.map((model) => ({
+        value: model.id,
+        label: model.name && model.name !== model.id ? `${model.name}（${model.id}）` : model.id,
+      }))
+      if (current && !options.some((option) => option.value === current)) {
+        options.unshift({ value: current, label: `${current}（当前值）` })
+      }
+      return options.length > 0 ? options : [{ value: current || '', label: current || '暂无可用模型' }]
+    }
+
+    function reasoningOptions(catalog, provider, model, current) {
+      const group = catalogGroups(catalog).find((item) => item.id === provider)
+      const entry = group && Array.isArray(group.models) ? group.models.find((item) => item.id === model) : undefined
+      const efforts = entry && entry.reasoning && Array.isArray(entry.reasoning.efforts) ? entry.reasoning.efforts : []
+      const options = [{ value: '', label: '模型默认' }]
+      for (const effort of efforts) {
+        if (!effort || typeof effort.id !== 'string') continue
+        options.push({
+          value: effort.id,
+          label: effort.name && effort.name !== effort.id ? `${effort.name}（${effort.id}）` : effort.id,
+        })
+      }
+      if (current && !options.some((option) => option.value === current)) {
+        options.push({ value: current, label: `${current}（当前值）` })
+      }
+      return options
+    }
+
+    function SettingsSelect({ value, options, onChange, disabled, label }) {
+      return h(
+        'select',
+        {
+          'aria-label': label,
+          value,
+          disabled,
+          onChange: (event) => onChange(event.target.value),
+          style: { ...settingsInputStyle, padding: '0 6px', cursor: disabled ? 'default' : 'pointer' },
+        },
+        options.map((option) => h('option', { key: option.value, value: option.value }, option.label)),
+      )
+    }
+
+    function RelaySwitch({ checked, onChange, disabled, label }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          role: 'switch',
+          'aria-checked': checked,
+          'aria-label': label,
+          disabled: disabled === true,
+          onClick: () => onChange(!checked),
+          style: {
+            boxSizing: 'border-box',
+            background: checked ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l3)',
+            cursor: disabled ? 'default' : 'pointer',
+            border: 0,
+            borderRadius: 999,
+            flex: 'none',
+            width: 36,
+            height: 20,
+            padding: 2,
+            position: 'relative',
+            opacity: disabled ? 0.5 : 1,
+          },
+        },
+        h('span', {
+          style: {
+            display: 'block',
+            width: 16,
+            height: 16,
+            borderRadius: '50%',
+            background: checked
+              ? 'var(--dsw-alias-label-primary-foreground)'
+              : 'var(--dsw-alias-switch-thumb)',
+            transition: 'transform .12s',
+            transform: checked ? 'translateX(16px)' : 'translateX(0)',
+          },
+        }),
+      )
+    }
+
+    function SettingsRow({ label, hint, children }) {
+      return h(
+        'div',
+        { style: { display: 'contents' } },
+        h('div', { style: { color: C.text, fontSize: 12.5, lineHeight: 1.5 } }, label),
+        h('div', { style: { display: 'flex', alignItems: 'center', minWidth: 0 } }, children),
+        h('div', { style: { color: C.muted, fontSize: 12, lineHeight: 1.6 } }, hint || ''),
+      )
+    }
+
+    function SettingsSection({ title, children }) {
+      return h(
+        'section',
+        { style: { marginBottom: 22 } },
+        h('h3', {
+          style: {
+            margin: '0 0 10px 0',
+            fontSize: 13.5,
+            fontWeight: 600,
+            color: C.text,
+            paddingBottom: 7,
+            borderBottom: `1px solid ${C.borderSoft}`,
+          },
+        }, title),
+        h('div', {
+          style: {
+            display: 'grid',
+            gridTemplateColumns: 'minmax(110px, 170px) minmax(150px, 230px) minmax(0, 1fr)',
+            gap: '10px 16px',
+            alignItems: 'center',
+          },
+        }, children),
+      )
+    }
+
+    function RelaySettingsView(props) {
+      const form = props.form
+      const [snapshot, setSnapshot] = React.useState(() => form && typeof form.getSnapshot === 'function' ? form.getSnapshot() : { status: 'unavailable', value: undefined, revision: undefined, writable: false })
+      const [draft, setDraft] = React.useState(() => readSettingsDraft(snapshot.value))
+      const [dirty, setDirty] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
+      const [message, setMessage] = React.useState('')
+      const [catalog, setCatalog] = React.useState(null)
+      const [catalogError, setCatalogError] = React.useState('')
+
+      React.useEffect(() => {
+        if (!form || typeof form.subscribe !== 'function' || typeof form.getSnapshot !== 'function') return undefined
+        const sync = () => {
+          const next = form.getSnapshot()
+          setSnapshot(next)
+          if (!dirty) setDraft(readSettingsDraft(next.value))
+        }
+        sync()
+        return form.subscribe(sync)
+      }, [form, dirty])
+
+      React.useEffect(() => {
+        if (typeof props.loadCatalog !== 'function') return undefined
+        let cancelled = false
+        Promise.resolve()
+          .then(() => props.loadCatalog())
+          .then((response) => {
+            if (cancelled) return
+            if (response && response.ok) {
+              setCatalog(response.value)
+              setCatalogError('')
+            } else {
+              setCatalogError(response && response.error && response.error.message ? response.error.message : '模型目录不可用')
+            }
+          })
+          .catch((error) => {
+            if (!cancelled) setCatalogError(error instanceof Error ? error.message : String(error))
+          })
+        return () => { cancelled = true }
+      }, [props.loadCatalog])
+
+      if (!form) return null
+
+      const update = (path, value) => {
+        setDraft((prev) => {
+          const next = { ...prev, worker: { ...prev.worker }, reviewer: { ...prev.reviewer }, parallel: { ...prev.parallel }, humanReview: { ...prev.humanReview }, workspaceScan: { ...prev.workspaceScan } }
+          if (path.length === 1) next[path[0]] = value
+          else next[path[0]][path[1]] = value
+          if (path.length === 2 && path[0] === 'workspaceScan' && path[1] === 'enabled' && value !== true) {
+            next.parallel.enabled = false
+          }
+          return next
+        })
+        setDirty(true)
+        if (message) setMessage('')
+      }
+
+      const updateRole = (role, patch) => {
+        setDraft((prev) => ({ ...prev, [role]: { ...prev[role], ...patch } }))
+        setDirty(true)
+        if (message) setMessage('')
+      }
+
+      const changeProvider = (role, provider) => {
+        const group = catalogGroups(catalog).find((item) => item.id === provider)
+        const models = group && Array.isArray(group.models) ? group.models : []
+        const patch = { provider }
+        if (models.length > 0 && !models.some((item) => item.id === draft[role].model)) {
+          patch.model = models[0].id
+          patch.reasoningEffort = models[0].reasoning?.defaultEffort ?? ''
+        }
+        updateRole(role, patch)
+      }
+
+      const changeModel = (role, model) => {
+        const group = catalogGroups(catalog).find((item) => item.id === draft[role].provider)
+        const entry = group && Array.isArray(group.models) ? group.models.find((item) => item.id === model) : undefined
+        updateRole(role, { model, reasoningEffort: entry?.reasoning?.defaultEffort ?? '' })
+      }
+
+      const save = async () => {
+        if (busy || !dirty) return
+        const initial = readSettingsDraft(snapshot.value)
+        const { ops, problems } = buildSettingsOps(draft, initial)
+        if (problems.length > 0) {
+          setMessage(problems.join('；'))
+          return
+        }
+        if (ops.length === 0) {
+          setMessage('没有需要保存的修改')
+          setDirty(false)
+          return
+        }
+        setBusy(true)
+        setMessage('')
+        try {
+          const accepted = await form.mutate(ops, snapshot.revision)
+          if (accepted) {
+            setDirty(false)
+            setMessage('已保存，下一次任务生效')
+          } else {
+            setMessage('保存未生效：请检查页面错误提示后重试')
+          }
+        } catch (error) {
+          setMessage(`保存失败：${error instanceof Error ? error.message : String(error)}`)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const disabled = busy || snapshot.writable === false || snapshot.status !== 'ready'
+      const input = (value, onChange, type) => h('input', {
+        type: type || 'text',
+        value,
+        disabled,
+        onChange: (event) => onChange(event.target.value),
+        style: settingsInputStyle,
+      })
+
+      return h(
+        'div',
+        { style: { color: C.text, fontSize: 13, padding: '4px 0 12px 0', maxWidth: 920 } },
+        snapshot.status === 'unavailable'
+          ? h('div', { style: { color: C.muted } }, '当前浏览器无法读取 relay 的配置。')
+          : snapshot.status === 'loading' || !snapshot.value
+            ? h('div', { style: { color: C.muted } }, '正在加载设置…')
+            : h(React.Fragment, null,
+              h(SettingsSection, { title: '默认模型路由' },
+                catalogError ? h('div', { style: { gridColumn: '1 / -1', color: C.bad, fontSize: 12 } }, `模型列表加载失败：${catalogError}；仍可保存当前值`) : null,
+                h(SettingsRow, { label: '默认执行者 provider', hint: '从当前可用 provider 选择' },
+                  h(SettingsSelect, { label: '默认执行者 provider', value: draft.worker.provider, options: providerOptions(catalog, draft.worker.provider), disabled, onChange: (v) => changeProvider('worker', v) }),
+                ),
+                h(SettingsRow, { label: '默认执行者 model', hint: '跟随 provider 显示可选模型' },
+                  h(SettingsSelect, { label: '默认执行者 model', value: draft.worker.model, options: modelOptions(catalog, draft.worker.provider, draft.worker.model), disabled, onChange: (v) => changeModel('worker', v) }),
+                ),
+                h(SettingsRow, { label: '执行者思考强度', hint: '模型支持时可选；默认使用模型默认值' },
+                  h(SettingsSelect, { label: '执行者思考强度', value: draft.worker.reasoningEffort, options: reasoningOptions(catalog, draft.worker.provider, draft.worker.model, draft.worker.reasoningEffort), disabled, onChange: (v) => updateRole('worker', { reasoningEffort: v }) }),
+                ),
+                h(SettingsRow, { label: '默认审核者 provider', hint: '从当前可用 provider 选择' },
+                  h(SettingsSelect, { label: '默认审核者 provider', value: draft.reviewer.provider, options: providerOptions(catalog, draft.reviewer.provider), disabled, onChange: (v) => changeProvider('reviewer', v) }),
+                ),
+                h(SettingsRow, { label: '默认审核者 model', hint: '跟随 provider 显示可选模型' },
+                  h(SettingsSelect, { label: '默认审核者 model', value: draft.reviewer.model, options: modelOptions(catalog, draft.reviewer.provider, draft.reviewer.model), disabled, onChange: (v) => changeModel('reviewer', v) }),
+                ),
+                h(SettingsRow, { label: '审核者思考强度', hint: '模型支持时可选；默认使用模型默认值' },
+                  h(SettingsSelect, { label: '审核者思考强度', value: draft.reviewer.reasoningEffort, options: reasoningOptions(catalog, draft.reviewer.provider, draft.reviewer.model, draft.reviewer.reasoningEffort), disabled, onChange: (v) => updateRole('reviewer', { reasoningEffort: v }) }),
+                ),
+              ),
+              h(SettingsSection, { title: '执行与并行' },
+                h(SettingsRow, { label: '最大执行轮次', hint: '单个任务最多执行/返修几轮，范围 1–6' }, input(draft.maxRounds, (v) => update(['maxRounds'], v), 'number')),
+                h(SettingsRow, { label: '允许并行分片', hint: '需先启用工作区指纹比对；未开启时显式分片按顺序执行' },
+                  h(RelaySwitch, { checked: draft.parallel.enabled === true, disabled: disabled || (draft.workspaceScan.enabled !== true && draft.parallel.enabled !== true), label: '允许并行分片', onChange: (v) => update(['parallel', 'enabled'], v) }),
+                ),
+                h(SettingsRow, { label: '最大并行 worker 数', hint: '允许并行时最多同时运行几个 worker，范围 1–4' }, input(draft.parallel.maxWorkers, (v) => update(['parallel', 'maxWorkers'], v), 'number')),
+              ),
+              h(SettingsSection, { title: '人工确认' },
+                h(SettingsRow, { label: '派发前确认', hint: '主模型派活前先展示确认清单' },
+                  h(RelaySwitch, { checked: draft.humanReview.confirmBeforeStart === true, disabled, label: '派发前确认', onChange: (v) => update(['humanReview', 'confirmBeforeStart'], v) }),
+                ),
+                h(SettingsRow, { label: '询问模型路由', hint: '未指定 worker / reviewer 时询问用户选择默认或自定义路由' },
+                  h(RelaySwitch, { checked: draft.humanReview.confirmRoute === true, disabled, label: '询问模型路由', onChange: (v) => update(['humanReview', 'confirmRoute'], v) }),
+                ),
+                h(SettingsRow, { label: '先询问是否使用 relay', hint: '派发前先询问是否真的需要 relay' },
+                  h(RelaySwitch, { checked: draft.humanReview.confirmRelay === true, disabled, label: '先询问是否使用 relay', onChange: (v) => update(['humanReview', 'confirmRelay'], v) }),
+                ),
+                h(SettingsRow, { label: '升级拍板阈值', hint: '连续驳回多少轮后请人决定；0 表示关闭，范围 0–6' }, input(draft.humanReview.escalateAfter, (v) => update(['humanReview', 'escalateAfter'], v), 'number')),
+              ),
+              h(SettingsSection, { title: '工作区扫描' },
+                h(SettingsRow, { label: '启用指纹比对', hint: '比较每轮改动文件，用于审核证据' },
+                  h(RelaySwitch, { checked: draft.workspaceScan.enabled === true, disabled, label: '启用指纹比对', onChange: (v) => update(['workspaceScan', 'enabled'], v) }),
+                ),
+                h(SettingsRow, { label: '最大扫描文件数', hint: '单次扫描最多文件数，范围 200–20000' }, input(draft.workspaceScan.maxFiles, (v) => update(['workspaceScan', 'maxFiles'], v), 'number')),
+                h(SettingsRow, { label: '最大扫描深度', hint: '文件夹扫描深度，范围 1–24' }, input(draft.workspaceScan.maxDepth, (v) => update(['workspaceScan', 'maxDepth'], v), 'number')),
+              ),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, paddingTop: 4 } },
+                h('button', {
+                  type: 'button',
+                  disabled: disabled || !dirty,
+                  onClick: save,
+                  style: {
+                    padding: '6px 16px',
+                    borderRadius: 6,
+                    border: `1px solid ${C.border}`,
+                    background: 'var(--dsw-alias-bg-layer-2)',
+                    color: C.text,
+                    font: 'inherit',
+                    fontSize: 12.5,
+                    cursor: disabled || !dirty ? 'default' : 'pointer',
+                    opacity: disabled || !dirty ? 0.5 : 1,
+                  },
+                }, busy ? '保存中…' : '保存'),
+                message.length > 0 ? h('span', { role: 'status', style: { color: message.startsWith('保存') || message.startsWith('已保存') || message === '没有需要保存的修改' ? C.muted : C.bad, fontSize: 12 } }, message) : null,
+              ),
+            ),
+      )
+    }
+
     return {
       inject: ['slots', 'sessions'],
       // 供冒烟测试直接验证内部组件；不进入任何 slot，不影响运行时。
-      __components: { SubagentRun, RoundRow, HumanBlock, WorkflowView, RelayView },
+      __components: { SubagentRun, RoundRow, HumanBlock, WorkflowView, RelayView, RelaySettingsView, readSettingsDraft, buildSettingsOps, providerOptions, modelOptions, reasoningOptions },
       apply(ctx) {
         ctx.slots.inject(TOOLVIEW, () => ctx.slots.register({
           name: TOOLVIEW,
@@ -1443,6 +1933,36 @@ window.__ModuleLoader__.load({
             },
           }),
         }, WorkflowView))
+        // 设置页：0.4.0-rc.1 的插件详情页会渲染 plugins.bundle.config 槽位。
+        // 用可选 inject 避免旧版客户端没有 configForms 时影响工具卡片。
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['configForms', 'remote', 'remote:models'], (settingsCtx) => {
+            if (!settingsCtx || !settingsCtx.configForms || typeof settingsCtx.configForms.get !== 'function') return
+            const form = settingsCtx.configForms.get('relay')
+            if (!form) return
+            const remote = settingsCtx.remote
+            const loadCatalog = remote && remote.models && typeof remote.models.catalog === 'function'
+              ? () => remote.models.catalog()
+              : undefined
+            settingsCtx.slots.inject('plugins.bundle.config', () => {
+              // 本地 link 常用别名 dsh-relay；npm 安装时 bundle 名称是包名 dsh-subagent-relay。
+              const disposeAlias = settingsCtx.slots.register({
+                name: 'plugins.bundle.config',
+                key: 'dsh-relay',
+                inject: () => ({ form, loadCatalog }),
+              }, RelaySettingsView)
+              const disposePackage = settingsCtx.slots.register({
+                name: 'plugins.bundle.config',
+                key: 'dsh-subagent-relay',
+                inject: () => ({ form, loadCatalog }),
+              }, RelaySettingsView)
+              return () => {
+                disposeAlias?.()
+                disposePackage?.()
+              }
+            })
+          })
+        }
       },
     }
   },

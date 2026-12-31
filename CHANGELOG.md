@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 — 2026-12-31
+
+**新增插件设置页与并行分片执行。**
+
+- 新增 `Config` 设置 schema（`@deepseek-ai/schemastery`），暴露默认 worker / reviewer 路由、推理强度、最大轮次、并行开关与最大并行数、人工确认与工作区扫描参数，并全部通过 volatile 配置支持保存后热生效。
+- 在 `plugins.bundle.config` 设置页注册 relay 配置组件：分「默认模型路由 / 执行与并行 / 人工确认 / 工作区扫描」四组，支持修改、校验、保存和状态提示；同时兼容本地别名 `dsh-relay` 与 npm 包名 `dsh-subagent-relay`。
+- 默认 provider / model / 思考强度改为读取 DSH 模型目录的下拉选择，模型列表随 provider 联动；开关改用 DSH 原生 Switch 样式（深灰底/浅色圆点关闭，品牌色底/前景色圆点开启）。
+- `normalizeConfig` 支持解包 volatile 引用；`relay.execute` 每次执行重新读取当前配置，设置只影响后续新任务。
+- 新增 `subtasks` 参数：主模型显式提交分片（`id` 可省略、`task`、`acceptance`、`scope`）；插件校验每片独立验收标准、合法相对 scope、唯一 id、非重叠范围，默认最多 8 片；不传时保持原有单 worker 串行流程。
+- 真实分片隔离执行：每个显式 `subtasks` 分片（无论并行开关开启还是关闭）都使用独立临时工作副本；设置页开启「允许并行分片」后按 `parallel.maxWorkers` 并发运行（默认最多 2，可设 1–4），未开启时按顺序执行。临时副本不复制 `.git` / 缓存目录，`node_modules` / `.venv` / `venv` 完整复制而非链接共享；每个分片独立完成 worker→reviewer 返修循环，只有审核通过且累计改动全部在其 scope 内时才合并回原工作区，范围外改动只留在副本中并被拦截，结束后清理副本。
+- 单分片通过后不再重复集成审核；多分片全部通过后做一次最终集成审核。最终集成审核只审核现有材料，不启动集成 worker，也不重新执行测试或命令，集成验证记录如实标为 `missing`。分片失败得到 `subtask-failed`（单分片失败保留其具体停止原因），集成驳回得到 `integration-rejected`，最终工作区出现未归属任何分片的改动得到 `scope-violation`。
+- 全局 `scope` 作为分片的外层允许范围：分片 scope 必须位于全局 scope 内，分片模式的初始/最终扫描也只覆盖全局 scope。工作区扫描未启用时设置页会阻止开启并行，并在关闭指纹比对时自动关闭并行开关。
+- 派发前确认清单展示各分片 id、任务摘要和 scope；客户端补齐 `subtask-failed` / `integration-rejected` / `scope-violation` 中文状态文案。新增 `subtasks` / `integration` / `parallel` 输出字段与历史记录 `subtask_id`；工作流卡片按分片显示 `分片 id · 第 N 轮` 与分片自己的任务，`最终集成审核` 单独标注，普通 relay 仍显示 `第 N 轮`；任务摘要支持悬停全文。并行 worker 子代理标签带分片 id，避免同模型同轮号撞标签。
+- 新增 `test/smoke-subtasks.mjs` 并扩展客户端测试，覆盖 schema volatile 字段、配置解包、热更新读取、设置页注册/渲染/保存与并行依赖校验，以及 subtasks 校验、并发与串行隔离执行、依赖目录完整复制、隔离副本清理、范围外改动不污染原工作区、全局 scope 约束、单分片不重复集成、确认清单分片展示和分片失败路径。
+
 ## 1.0.7 — 2026-12-28
 
 **兼容 DSH 0.4.0-rc.1。**

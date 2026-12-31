@@ -24,6 +24,7 @@ const React = {
     const set = (next) => { hookState[index] = typeof next === 'function' ? next(hookState[index]) : next }
     return [hookState[index], set]
   },
+  useEffect() {},
   Fragment: 'Fragment',
 }
 
@@ -49,11 +50,29 @@ assert.strictEqual(typeof plugin.exports.apply, 'function')
 // ---- 注册检查 --------------------------------------------------------------
 const registrations = []
 const historyRequests = []
-plugin.exports.apply({
+const settingsSnapshot = {
+  status: 'ready',
+  value: {
+    maxRounds: 3,
+    worker: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: '' },
+    reviewer: { provider: 'deepseek-account', model: 'deepseek-v4-pro', reasoningEffort: 'high' },
+    parallel: { enabled: false, maxWorkers: 2 },
+    humanReview: { confirmBeforeStart: true, confirmRoute: true, confirmRelay: true, escalateAfter: 3 },
+    workspaceScan: { enabled: true, maxFiles: 4000, maxDepth: 8 },
+  },
+  revision: 7,
+  writable: true,
+}
+const mockConfigForm = {
+  getSnapshot: () => settingsSnapshot,
+  subscribe: () => () => {},
+  mutate: async () => true,
+}
+const applyCtx = {
   sessions: { binding(id) { return { session: { async loadThrough(seq) { historyRequests.push({ id, seq }) } } } } },
   slots: {
     inject(name, callback) {
-      assert.ok(name === 'tool.call.toolview' || name === 'conversation.view', `unexpected slot: ${name}`)
+      assert.ok(name === 'tool.call.toolview' || name === 'conversation.view' || name === 'plugins.bundle.config', `unexpected slot: ${name}`)
       callback()
     },
     register(options, component) {
@@ -61,7 +80,11 @@ plugin.exports.apply({
       return () => {}
     },
   },
-})
+  inject(deps, callback) {
+    if (deps.includes('configForms')) callback({ ...applyCtx, configForms: { get: (id) => id === 'relay' ? mockConfigForm : undefined } })
+  },
+}
+plugin.exports.apply(applyCtx)
 
 const toolview = registrations.find((entry) => entry.options.name === 'tool.call.toolview')
 const view = registrations.find((entry) => entry.options.name === 'conversation.view')
@@ -78,6 +101,68 @@ assert.deepStrictEqual(historyRequests, [{ id: 'history-session', seq: 0 }])
 assert.strictEqual(view.options.label(), '工作流')
 const WorkflowView = view.component
 assert.strictEqual(typeof WorkflowView, 'function')
+
+// ---- 设置页注册与渲染 ------------------------------------------------------
+const settingsReg = registrations.find((entry) => entry.options.name === 'plugins.bundle.config')
+assert.ok(settingsReg, '没有注册 plugins.bundle.config 设置页')
+assert.equal(settingsReg.options.key, 'dsh-relay')
+assert.equal(settingsReg.options.inject().form, mockConfigForm)
+assert.equal(typeof plugin.exports.__components.RelaySettingsView, 'function')
+{
+  hookCursor = 0
+  hookState.length = 0
+  const tree = plugin.exports.__components.RelaySettingsView({ form: mockConfigForm })
+  const flat = JSON.stringify(expand(tree), (key, value) => (typeof value === 'function' ? undefined : value))
+  for (const label of ['默认模型路由', '执行与并行', '人工确认', '工作区扫描', '允许并行分片', '最大执行轮次', '保存']) {
+    assert.ok(flat.includes(label), `设置页缺少「${label}」`)
+  }
+  assert.ok(flat.includes('"role":"switch"'), '设置页应使用开关控件')
+  assert.ok(flat.includes('"type":"select"'), '模型路由字段应渲染为下拉框')
+}
+{
+  const catalog = {
+    groups: [
+      { id: 'deepseek-account', name: 'DeepSeek 账号', models: [
+        { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
+        { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', reasoning: { defaultEffort: 'high', efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } },
+      ] },
+      { id: 'yg', name: 'YG', models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1' }] },
+    ],
+  }
+  const providers = plugin.exports.__components.providerOptions(catalog, 'deepseek-account')
+  assert.deepEqual(providers.map((item) => item.value), ['deepseek-account', 'yg'])
+  assert.ok(providers[0].label.includes('DeepSeek 账号'))
+  const models = plugin.exports.__components.modelOptions(catalog, 'deepseek-account', 'deepseek-flash')
+  assert.deepEqual(models.map((item) => item.value), ['deepseek-flash', 'deepseek-v4-pro'])
+  const efforts = plugin.exports.__components.reasoningOptions(catalog, 'deepseek-account', 'deepseek-v4-pro', 'high')
+  assert.deepEqual(efforts.map((item) => item.value), ['', 'low', 'high'])
+  const fallback = plugin.exports.__components.reasoningOptions(null, 'p', 'm', 'high')
+  assert.deepEqual(fallback.map((item) => item.value), ['', 'high'])
+}
+{
+  const draft = plugin.exports.__components.readSettingsDraft(settingsSnapshot.value)
+  draft.worker.provider = 'yg'
+  draft.worker.model = 'gpt-6.1-sol'
+  draft.parallel.enabled = true
+  draft.parallel.maxWorkers = '4'
+  draft.maxRounds = '5'
+  const { ops, problems } = plugin.exports.__components.buildSettingsOps(draft, plugin.exports.__components.readSettingsDraft(settingsSnapshot.value))
+  assert.deepEqual(problems, [])
+  assert.deepEqual(ops, [
+    { op: 'set', path: ['maxRounds'], value: 5 },
+    { op: 'set', path: ['worker', 'provider'], value: 'yg' },
+    { op: 'set', path: ['worker', 'model'], value: 'gpt-6.1-sol' },
+    { op: 'set', path: ['parallel', 'enabled'], value: true },
+    { op: 'set', path: ['parallel', 'maxWorkers'], value: 4 },
+  ])
+}
+{
+  const draft = plugin.exports.__components.readSettingsDraft(settingsSnapshot.value)
+  draft.parallel.enabled = true
+  draft.workspaceScan.enabled = false
+  const { problems } = plugin.exports.__components.buildSettingsOps(draft, plugin.exports.__components.readSettingsDraft(settingsSnapshot.value))
+  assert.ok(problems.some((item) => item.includes('开启并行分片需要同时启用工作区指纹比对')))
+}
 
 // ---- 桩 useDisclosure ------------------------------------------------------
 function makeUseDisclosure(expanded = false) {
@@ -339,6 +424,9 @@ const STOP_TEXT = {
   'max-rounds': '轮次用尽',
   'no-progress': '连续无进展',
   aborted: '已中断',
+  'subtask-failed': '分片未全部通过',
+  'integration-rejected': '集成审核未通过',
+  'scope-violation': '存在范围外改动',
 }
 for (const [stopped, text] of Object.entries(STOP_TEXT)) {
   hookCursor = 0
@@ -633,6 +721,63 @@ for (const [stopped, text] of Object.entries(STOP_TEXT)) {
   }
   if (flat.includes('无审核记录')) {
     console.error('FAIL 同 label 撞名时不该出现「无审核记录」')
+    process.exitCode = 1
+  }
+}
+
+// ---- 并行分片工作流：分片 id、分片任务和集成审核分别显示 -----------------
+{
+  const parallelMeta = {
+    ...meta,
+    rounds: 3,
+    passed: true,
+    worker: 'p/m',
+    reviewer: 'q/r',
+    subtaskTasks: { backend: '实现后端接口', frontend: '接入前端表单' },
+    rounds_detail: [
+      { round: 1, subtaskId: 'backend', passed: true, score: 95, summary: '后端通过', changeCount: 1, issues: [], files: ['src/server/a.js'], workerRoute: 'p/m', reviewerRoute: 'q/r', report: '后端报告' },
+      { round: 1, subtaskId: 'frontend', passed: true, score: 95, summary: '前端通过', changeCount: 1, issues: [], files: ['src/client/b.js'], workerRoute: 'p/m', reviewerRoute: 'q/r', report: '前端报告' },
+      { round: 1, subtaskId: 'integration', passed: true, score: 90, summary: '集成通过', changeCount: 2, issues: [], files: ['src/server/a.js', 'src/client/b.js'], workerRoute: 'p/m', reviewerRoute: 'q/r', report: '集成报告' },
+    ],
+  }
+  const parallelNode = {
+    key: 'tool-parallel', kind: 'tool-call', anchorSeq: 30,
+    data: {
+      root: {
+        kind: 'tool-result', callId: 'call-parallel', name: 'relay', isError: false,
+        time: Date.UTC(2026, 11, 8, 8, 0), args: fakeArgs(), meta: parallelMeta,
+      },
+    },
+  }
+  const parallelSessions = {
+    projectionsBySession: {
+      s1: {
+        values: {
+          subagentCatalog: [
+            { id: 'sub-backend', label: 'm · relay 分片backend 第1轮', mode: 'continuable' },
+            { id: 'sub-frontend', label: 'm · relay 分片frontend 第1轮', mode: 'continuable' },
+          ],
+        },
+      },
+    },
+    byId: { 'sub-backend': { running: false }, 'sub-frontend': { running: false } },
+  }
+  hookCursor = 0
+  hookState.length = 0
+  const treeParallel = expand(WorkflowView({
+    useChat: fakeUseChat(makeChatSnapshot({ 'tool-parallel': parallelNode })),
+    useSessions: (selector) => selector(parallelSessions),
+    sessionId: 's1',
+  }))
+  const flatParallel = JSON.stringify(treeParallel, (key, value) => (typeof value === 'function' ? undefined : value))
+  for (const expected of ['分片 backend · 第 1 轮', '分片 frontend · 第 1 轮', '最终集成审核', '实现后端接口', '接入前端表单']) {
+    if (!flatParallel.includes(expected)) {
+      console.error(`FAIL 并行分片工作流缺少: ${expected}`)
+      process.exitCode = 1
+    }
+  }
+  if (flatParallel.includes('无审核记录')) {
+    console.error('FAIL 并行分片子代理标签应匹配，不应出现无审核记录')
     process.exitCode = 1
   }
 }

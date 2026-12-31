@@ -22,6 +22,7 @@
 //   lib/plugin.js       apply：注册工具并运行派活 → 审核 → 返修状态机
 
 export { name, inject, apply } from './lib/plugin.js'
+export { Config } from './lib/schema.js'
 
 // 仅用于测试：导出证据读取、载荷组装、指纹与路径归一化，便于在不启动模型的条件下验证
 // 审核方实际收到什么、以及扫描范围解析成什么路径。
